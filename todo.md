@@ -1,5 +1,22 @@
 # TODO — remaining Phase-1 gates + session log
 
+## Session log — 2026-12-02: memory_fix Stage 3 (shared leaf-sphere f_prepass)
+
+`f_prepass` now walks once per leaf using the leaf bounding sphere, flushes
+far-field monopoles in 64-cell L1-resident batches, and evaluates near-field
+leaves exactly in 8-wide AVX-512 (`r2 > 0` masks self/coincident pairs). Both
+serial and parallel paths use it (leaves partitioned by particle count); GPU
+refresh inherits the same call.
+
+N=1e6 p=8 eps=1e-5 8T: prepass 1.11-1.54s -> 0.073-0.098s (~11-15x);
+total 2.29-2.81s -> 1.99-2.08s at n_leaf=96. Post-stage sweep: n_leaf 160
+1.71s, 192 1.65s, 256 1.89s, 384 2.49s (record P2P grows); keep 96
+until Stage 4 shifts the replay/P2P balance. Raw leaf fmin differs from
+the old per-particle walk by up to ~9%, but the N=100k/300-step
+energy-gate trajectory is identical at printed precision (drift 1.009e-4,
+slope 4.44e-7/step); exit gate 1.156e-5; smoke drift 3.9e-6. 37 unit
+tests green, including exact serial/parallel f_prepass equality.
+
 ## Session log — 2026-12-02: memory_fix Stage 1 (P2P masks + n_leaf)
 
 Implemented `memory_fix.md` Stage 1. `p2p_pair_avx512` unrolls source rows

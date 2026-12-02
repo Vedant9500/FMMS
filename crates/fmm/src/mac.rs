@@ -146,6 +146,227 @@ fn f_walk(bodies: &crate::bodies::Bodies, tree: &Octree, i: usize, stack: &mut V
     fi
 }
 
+const FAR_BUF: usize = 64;
+
+fn leaf_ids(tree: &Octree) -> Vec<u32> {
+    (0..tree.cells.len())
+        .filter(|&c| tree.is_leaf(c))
+        .map(|c| c as u32)
+        .collect()
+}
+
+/// Add the monopole contribution of buffered far-field cells to one leaf's
+/// particles (8-wide, masked tail).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn flush_far_avx512(
+    bodies: &crate::bodies::Bodies,
+    tree: &Octree,
+    first: usize,
+    far: &[u32],
+    f: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+    let count = f.len();
+    let one = _mm512_set1_pd(1.0);
+    for &cid in far {
+        let cell = &tree.cells[cid as usize];
+        let cx = _mm512_set1_pd(cell.cen[0]);
+        let cy = _mm512_set1_pd(cell.cen[1]);
+        let cz = _mm512_set1_pd(cell.cen[2]);
+        let mass = _mm512_set1_pd(cell.mass);
+        let mut k = 0usize;
+        while k + 8 <= count {
+            let px = _mm512_loadu_pd(bodies.x.as_ptr().add(first + k));
+            let py = _mm512_loadu_pd(bodies.y.as_ptr().add(first + k));
+            let pz = _mm512_loadu_pd(bodies.z.as_ptr().add(first + k));
+            let dx = _mm512_sub_pd(px, cx);
+            let dy = _mm512_sub_pd(py, cy);
+            let dz = _mm512_sub_pd(pz, cz);
+            let r2 = _mm512_fmadd_pd(dz, dz, _mm512_fmadd_pd(dy, dy, _mm512_mul_pd(dx, dx)));
+            let inv = _mm512_div_pd(one, r2);
+            let fv = _mm512_loadu_pd(f.as_ptr().add(k));
+            _mm512_storeu_pd(f.as_mut_ptr().add(k), _mm512_fmadd_pd(mass, inv, fv));
+            k += 8;
+        }
+        if k < count {
+            let rem = count - k;
+            let mask = ((1u32 << rem) - 1) as __mmask8;
+            let px = _mm512_maskz_loadu_pd(mask, bodies.x.as_ptr().add(first + k));
+            let py = _mm512_maskz_loadu_pd(mask, bodies.y.as_ptr().add(first + k));
+            let pz = _mm512_maskz_loadu_pd(mask, bodies.z.as_ptr().add(first + k));
+            let dx = _mm512_sub_pd(px, cx);
+            let dy = _mm512_sub_pd(py, cy);
+            let dz = _mm512_sub_pd(pz, cz);
+            let r2 = _mm512_fmadd_pd(dz, dz, _mm512_fmadd_pd(dy, dy, _mm512_mul_pd(dx, dx)));
+            let inv = _mm512_div_pd(one, r2);
+            let fv = _mm512_maskz_loadu_pd(mask, f.as_ptr().add(k));
+            _mm512_mask_storeu_pd(
+                f.as_mut_ptr().add(k),
+                mask,
+                _mm512_add_pd(fv, _mm512_mul_pd(mass, inv)),
+            );
+        }
+    }
+}
+
+/// Add exact near-field particle contributions from one leaf to another.
+/// `r2 > 0` excludes self and coincident pairs.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn add_near_avx512(
+    bodies: &crate::bodies::Bodies,
+    p_first: usize,
+    p_count: usize,
+    q_first: usize,
+    q_count: usize,
+    f: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+    let zero = _mm512_setzero_pd();
+    for k in 0..p_count {
+        let px = _mm512_set1_pd(bodies.x[p_first + k]);
+        let py = _mm512_set1_pd(bodies.y[p_first + k]);
+        let pz = _mm512_set1_pd(bodies.z[p_first + k]);
+        let mut acc = zero;
+        let mut jj = 0usize;
+        while jj + 8 <= q_count {
+            let qx = _mm512_loadu_pd(bodies.x.as_ptr().add(q_first + jj));
+            let qy = _mm512_loadu_pd(bodies.y.as_ptr().add(q_first + jj));
+            let qz = _mm512_loadu_pd(bodies.z.as_ptr().add(q_first + jj));
+            let mq = _mm512_loadu_pd(bodies.m.as_ptr().add(q_first + jj));
+            let dx = _mm512_sub_pd(px, qx);
+            let dy = _mm512_sub_pd(py, qy);
+            let dz = _mm512_sub_pd(pz, qz);
+            let r2 = _mm512_fmadd_pd(dz, dz, _mm512_fmadd_pd(dy, dy, _mm512_mul_pd(dx, dx)));
+            let valid = _mm512_cmp_pd_mask(r2, zero, _CMP_GT_OQ);
+            acc = _mm512_add_pd(acc, _mm512_maskz_div_pd(valid, mq, r2));
+            jj += 8;
+        }
+        if jj < q_count {
+            let rem = q_count - jj;
+            let mask = ((1u32 << rem) - 1) as __mmask8;
+            let qx = _mm512_maskz_loadu_pd(mask, bodies.x.as_ptr().add(q_first + jj));
+            let qy = _mm512_maskz_loadu_pd(mask, bodies.y.as_ptr().add(q_first + jj));
+            let qz = _mm512_maskz_loadu_pd(mask, bodies.z.as_ptr().add(q_first + jj));
+            let mq = _mm512_maskz_loadu_pd(mask, bodies.m.as_ptr().add(q_first + jj));
+            let dx = _mm512_sub_pd(px, qx);
+            let dy = _mm512_sub_pd(py, qy);
+            let dz = _mm512_sub_pd(pz, qz);
+            let r2 = _mm512_fmadd_pd(dz, dz, _mm512_fmadd_pd(dy, dy, _mm512_mul_pd(dx, dx)));
+            let valid = _mm512_cmp_pd_mask(r2, zero, _CMP_GT_OQ) & mask;
+            acc = _mm512_add_pd(acc, _mm512_maskz_div_pd(valid, mq, r2));
+        }
+        f[k] += _mm512_reduce_add_pd(acc);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn walk_leaf_avx512(
+    bodies: &crate::bodies::Bodies,
+    tree: &Octree,
+    leaf: usize,
+    f: &mut [f64],
+    stack: &mut Vec<usize>,
+    far: &mut [u32; FAR_BUF],
+) {
+    let lc = tree.cells[leaf];
+    let first = lc.first;
+    let mut nfar = 0usize;
+    stack.clear();
+    stack.push(0);
+    while let Some(c) = stack.pop() {
+        let cell = &tree.cells[c];
+        let dx = cell.cen[0] - lc.cen[0];
+        let dy = cell.cen[1] - lc.cen[1];
+        let dz = cell.cen[2] - lc.cen[2];
+        let rs = cell.rho + lc.rho;
+        if dx * dx + dy * dy + dz * dz > rs * rs {
+            far[nfar] = c as u32;
+            nfar += 1;
+            if nfar == FAR_BUF {
+                flush_far_avx512(bodies, tree, first, &far[..nfar], f);
+                nfar = 0;
+            }
+        } else if tree.is_leaf(c) {
+            let q = tree.cells[c];
+            add_near_avx512(bodies, first, f.len(), q.first, q.count, f);
+        } else {
+            for &ch in &cell.children {
+                if ch >= 0 {
+                    stack.push(ch as usize);
+                }
+            }
+        }
+    }
+    if nfar > 0 {
+        flush_far_avx512(bodies, tree, first, &far[..nfar], f);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn f_prepass_shared_avx512(bodies: &crate::bodies::Bodies, tree: &Octree, f: &mut [f64]) {
+    let leaves = leaf_ids(tree);
+    let mut stack: Vec<usize> = Vec::with_capacity(256);
+    let mut far = [0u32; FAR_BUF];
+    for &l in &leaves {
+        let cell = tree.cells[l as usize];
+        let fs = &mut f[cell.first..cell.first + cell.count];
+        walk_leaf_avx512(bodies, tree, l as usize, fs, &mut stack, &mut far);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn f_prepass_shared_par_avx512(
+    bodies: &crate::bodies::Bodies,
+    tree: &Octree,
+    f: &mut [f64],
+    nthreads: usize,
+) {
+    let leaves = leaf_ids(tree);
+    if nthreads <= 1 || leaves.len() <= 1 {
+        f_prepass_shared_avx512(bodies, tree, f);
+        return;
+    }
+    let target = f.len().div_ceil(nthreads);
+    let mut bounds = vec![0usize];
+    let mut acc = 0usize;
+    for (i, &l) in leaves.iter().enumerate() {
+        acc += tree.cells[l as usize].count;
+        if acc >= target && bounds.len() < nthreads {
+            bounds.push(i + 1);
+            acc = 0;
+        }
+    }
+    let nb = bounds.len();
+    let base = crate::SendPtr(f.as_mut_ptr());
+    std::thread::scope(|s| {
+        for j in 0..nb {
+            let lo = bounds[j];
+            let hi = if j + 1 < nb {
+                bounds[j + 1]
+            } else {
+                leaves.len()
+            };
+            if hi <= lo {
+                continue;
+            }
+            let leaves = &leaves;
+            let base = crate::SendPtr(base.ptr());
+            s.spawn(move || {
+                let mut stack: Vec<usize> = Vec::with_capacity(256);
+                let mut far = [0u32; FAR_BUF];
+                for &l in &leaves[lo..hi] {
+                    let cell = tree.cells[l as usize];
+                    let fs = std::slice::from_raw_parts_mut(base.ptr().add(cell.first), cell.count);
+                    walk_leaf_avx512(bodies, tree, l as usize, fs, &mut stack, &mut far);
+                }
+            });
+        }
+    });
+}
+
 /// Per-cell fmin from per-particle f (children appear after parents in the
 /// cell array, so the reverse sweep sees leaves first).
 fn fmin_of(f: &[f64], tree: &Octree) -> Vec<f64> {
@@ -177,6 +398,16 @@ fn fmin_of(f: &[f64], tree: &Octree) -> Vec<f64> {
 pub fn f_prepass(bodies: &crate::bodies::Bodies, tree: &Octree) -> (Vec<f64>, Vec<f64>) {
     let n = bodies.x.len();
     let mut f = vec![0.0; n];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            unsafe {
+                f_prepass_shared_avx512(bodies, tree, &mut f);
+            }
+            let fmin = fmin_of(&f, tree);
+            return (f, fmin);
+        }
+    }
     let mut stack: Vec<usize> = Vec::with_capacity(64);
     for i in 0..n {
         f[i] = f_walk(bodies, tree, i, &mut stack);
@@ -196,6 +427,16 @@ pub fn f_prepass_par(
 ) -> (Vec<f64>, Vec<f64>) {
     let n = bodies.x.len();
     let mut f = vec![0.0; n];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            unsafe {
+                f_prepass_shared_par_avx512(bodies, tree, &mut f, nthreads);
+            }
+            let fmin = fmin_of(&f, tree);
+            return (f, fmin);
+        }
+    }
     let chunk = n.div_ceil(nthreads.max(1));
     std::thread::scope(|s| {
         for (t, piece) in f.chunks_mut(chunk).enumerate() {
