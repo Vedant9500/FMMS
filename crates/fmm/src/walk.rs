@@ -720,7 +720,6 @@ pub fn dual_walk_par_half(
     let split = record_pairs_par_split(bodies, tree, p, eps, pows, binom, fmin, &[], nthreads);
     let t_record = split.record_ms;
     let workers = split.tbodies;
-    let npairs: usize = split.pair_lists.iter().map(|l| l.len()).sum();
     let csr = build_dst_csr(&split.pair_lists, ncells);
     let t_part = t_start.elapsed().as_millis() as u64 - t_record;
     drop(split.pair_lists);
@@ -814,7 +813,6 @@ pub fn dual_walk_par_half(
     T_ALLOC_MS.store(0, Ordering::Relaxed);
     T_REPLAY_MS.store(t_replay_done - t_record - t_part, Ordering::Relaxed);
     T_REDUCE_MS.store(t_end - t_replay_done, Ordering::Relaxed);
-    let _ = npairs;
 }
 
 #[cfg(test)]
@@ -925,7 +923,6 @@ mod tests {
             &mut bp, &tree, p, eps, &hpows, &binom, &fmin, &half, &mut lp, nthreads,
         );
 
-        let dh = crate::harmonic::dim_half(p);
         for c in 0..ncells {
             for ni in 0..=p {
                 for m in 0..=ni {
@@ -943,7 +940,6 @@ mod tests {
                 }
             }
         }
-        let _ = dh;
         for k in 0..n {
             for (a, b) in [
                 (bs.ax[k], bp.ax[k]),

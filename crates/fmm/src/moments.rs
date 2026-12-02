@@ -380,7 +380,7 @@ mod tests {
 
     #[test]
     fn half_moments_match_full() {
-        use crate::harmonic::{dim_half, hidx, HalfExp};
+        use crate::harmonic::HalfExp;
         let parts = plummer(4096, [0.0; 3], 31);
         let tree = Octree::build(&parts, 24);
         let bodies = crate::bodies::Bodies::from_parts(&parts, &tree.order);
@@ -415,6 +415,5 @@ mod tests {
                 "pows[{i}]"
             );
         }
-        let _ = (dim_half(p), hidx(0, 0));
     }
 }

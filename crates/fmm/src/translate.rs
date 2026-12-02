@@ -774,7 +774,6 @@ mod tests {
                 );
             }
         }
-        let _ = dim_half(p);
     }
 
     #[test]
@@ -808,7 +807,7 @@ mod tests {
             None,
         );
 
-        let dh = dim_half(p);
+        let dh = crate::harmonic::dim_half(p);
         let mut hre = vec![0.0; ncells * dh];
         let mut him = vec![0.0; ncells * dh];
         for c in 0..ncells {
