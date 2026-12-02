@@ -110,8 +110,8 @@ fn scalar_mutual(b: &mut Bodies, first: usize, i: usize, j: usize) {
 }
 
 /// AVX-512 FP64 kernel for one leaf cell, i-unrolled 2. j-lanes start at i+1 so
-/// every lane is a valid pair (no per-block mask needed); the intra-pair (i0,i1)
-/// and the unaligned tail run scalar.
+/// every full block is a valid pair; the intra-pair (i0,i1) is scalar and the
+/// final partial block uses masked lanes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn p2p_self_avx512(b: &mut Bodies, first: usize, count: usize) {
@@ -215,9 +215,95 @@ unsafe fn p2p_self_avx512(b: &mut Bodies, first: usize, count: usize) {
             );
             jj += 8;
         }
-        for j in jj..count {
-            scalar_mutual(b, first, i0, j);
-            scalar_mutual(b, first, i1, j);
+        if jj < count {
+            let rem = count - jj;
+            let k = ((1u32 << rem) - 1) as __mmask8;
+            let o = first + jj;
+            let xb = _mm512_maskz_loadu_pd(k, b.x.as_ptr().add(o));
+            let yb = _mm512_maskz_loadu_pd(k, b.y.as_ptr().add(o));
+            let zb = _mm512_maskz_loadu_pd(k, b.z.as_ptr().add(o));
+            let mb = _mm512_maskz_loadu_pd(k, b.m.as_ptr().add(o));
+
+            let dx0 = _mm512_sub_pd(xb, x0);
+            let dy0 = _mm512_sub_pd(yb, y0);
+            let dz0 = _mm512_sub_pd(zb, z0);
+            let r2 = _mm512_fmadd_pd(dz0, dz0, _mm512_fmadd_pd(dy0, dy0, _mm512_mul_pd(dx0, dx0)));
+            let inv = _mm512_rsqrt14_pd(r2);
+            let inv = _mm512_mul_pd(
+                _mm512_mul_pd(inv, _mm512_fnmadd_pd(_mm512_mul_pd(inv, inv), r2, three)),
+                half,
+            );
+            let inv = _mm512_mul_pd(
+                _mm512_mul_pd(inv, _mm512_fnmadd_pd(_mm512_mul_pd(inv, inv), r2, three)),
+                half,
+            );
+            let inv3 = _mm512_mul_pd(_mm512_mul_pd(inv, inv), inv);
+            let f = _mm512_mul_pd(mb, inv3);
+            a0x = _mm512_mask3_fmadd_pd(f, dx0, a0x, k);
+            a0y = _mm512_mask3_fmadd_pd(f, dy0, a0y, k);
+            a0z = _mm512_mask3_fmadd_pd(f, dz0, a0z, k);
+            p0 = _mm512_mask3_fmadd_pd(mb, inv, p0, k);
+            let fm0 = _mm512_mul_pd(m0, inv3);
+            let mut dax = _mm512_mul_pd(fm0, dx0);
+            let mut day = _mm512_mul_pd(fm0, dy0);
+            let mut daz = _mm512_mul_pd(fm0, dz0);
+            let mut dpot = _mm512_mul_pd(m0, inv);
+
+            let dx1 = _mm512_sub_pd(xb, x1);
+            let dy1 = _mm512_sub_pd(yb, y1);
+            let dz1 = _mm512_sub_pd(zb, z1);
+            let r2b = _mm512_fmadd_pd(dz1, dz1, _mm512_fmadd_pd(dy1, dy1, _mm512_mul_pd(dx1, dx1)));
+            let invb = _mm512_rsqrt14_pd(r2b);
+            let invb = _mm512_mul_pd(
+                _mm512_mul_pd(
+                    invb,
+                    _mm512_fnmadd_pd(_mm512_mul_pd(invb, invb), r2b, three),
+                ),
+                half,
+            );
+            let invb = _mm512_mul_pd(
+                _mm512_mul_pd(
+                    invb,
+                    _mm512_fnmadd_pd(_mm512_mul_pd(invb, invb), r2b, three),
+                ),
+                half,
+            );
+            let inv3b = _mm512_mul_pd(_mm512_mul_pd(invb, invb), invb);
+            let fb = _mm512_mul_pd(mb, inv3b);
+            a1x = _mm512_mask3_fmadd_pd(fb, dx1, a1x, k);
+            a1y = _mm512_mask3_fmadd_pd(fb, dy1, a1y, k);
+            a1z = _mm512_mask3_fmadd_pd(fb, dz1, a1z, k);
+            p1 = _mm512_mask3_fmadd_pd(mb, invb, p1, k);
+            let fm1 = _mm512_mul_pd(m1, inv3b);
+            dax = _mm512_fmadd_pd(fm1, dx1, dax);
+            day = _mm512_fmadd_pd(fm1, dy1, day);
+            daz = _mm512_fmadd_pd(fm1, dz1, daz);
+            dpot = _mm512_fmadd_pd(m1, invb, dpot);
+
+            let axj = _mm512_maskz_loadu_pd(k, b.ax.as_ptr().add(o));
+            _mm512_mask_storeu_pd(
+                b.ax.as_mut_ptr().add(o),
+                k,
+                _mm512_mask_sub_pd(axj, k, axj, dax),
+            );
+            let ayj = _mm512_maskz_loadu_pd(k, b.ay.as_ptr().add(o));
+            _mm512_mask_storeu_pd(
+                b.ay.as_mut_ptr().add(o),
+                k,
+                _mm512_mask_sub_pd(ayj, k, ayj, day),
+            );
+            let azj = _mm512_maskz_loadu_pd(k, b.az.as_ptr().add(o));
+            _mm512_mask_storeu_pd(
+                b.az.as_mut_ptr().add(o),
+                k,
+                _mm512_mask_sub_pd(azj, k, azj, daz),
+            );
+            let pj = _mm512_maskz_loadu_pd(k, b.pot.as_ptr().add(o));
+            _mm512_mask_storeu_pd(
+                b.pot.as_mut_ptr().add(o),
+                k,
+                _mm512_mask_add_pd(pj, k, pj, dpot),
+            );
         }
         b.ax[first + i0] += hsum512(a0x);
         b.ay[first + i0] += hsum512(a0y);
@@ -236,7 +322,115 @@ unsafe fn p2p_self_avx512(b: &mut Bodies, first: usize, count: usize) {
     }
 }
 
-/// AVX-512 FP64 kernel between two leaf cells (all i × j pairs).
+/// One source row against all targets, with a masked final chunk.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn p2p_pair_row_avx512(
+    b: &mut Bodies,
+    ai: usize,
+    b_first: usize,
+    b_count: usize,
+    three: std::arch::x86_64::__m512d,
+    half: std::arch::x86_64::__m512d,
+) {
+    use std::arch::x86_64::*;
+    let xi = _mm512_set1_pd(b.x[ai]);
+    let yi = _mm512_set1_pd(b.y[ai]);
+    let zi = _mm512_set1_pd(b.z[ai]);
+    let mi = b.m[ai];
+    let mut axacc = _mm512_setzero_pd();
+    let mut ayacc = _mm512_setzero_pd();
+    let mut azacc = _mm512_setzero_pd();
+    let mut potacc = _mm512_setzero_pd();
+    let mut jj = 0usize;
+    while jj + 8 <= b_count {
+        let bp = b_first + jj;
+        let xb = _mm512_loadu_pd(b.x.as_ptr().add(bp));
+        let yb = _mm512_loadu_pd(b.y.as_ptr().add(bp));
+        let zb = _mm512_loadu_pd(b.z.as_ptr().add(bp));
+        let mb = _mm512_loadu_pd(b.m.as_ptr().add(bp));
+        let dx = _mm512_sub_pd(xb, xi);
+        let dy = _mm512_sub_pd(yb, yi);
+        let dz = _mm512_sub_pd(zb, zi);
+        let r2 = _mm512_fmadd_pd(dz, dz, _mm512_fmadd_pd(dy, dy, _mm512_mul_pd(dx, dx)));
+        let inv = _mm512_rsqrt14_pd(r2);
+        let inv = _mm512_mul_pd(
+            _mm512_mul_pd(inv, _mm512_fnmadd_pd(_mm512_mul_pd(inv, inv), r2, three)),
+            half,
+        );
+        let inv = _mm512_mul_pd(
+            _mm512_mul_pd(inv, _mm512_fnmadd_pd(_mm512_mul_pd(inv, inv), r2, three)),
+            half,
+        );
+        let inv3 = _mm512_mul_pd(_mm512_mul_pd(inv, inv), inv);
+        let f = _mm512_mul_pd(mb, inv3);
+        axacc = _mm512_fmadd_pd(f, dx, axacc);
+        ayacc = _mm512_fmadd_pd(f, dy, ayacc);
+        azacc = _mm512_fmadd_pd(f, dz, azacc);
+        potacc = _mm512_fmadd_pd(mb, inv, potacc);
+        let fm = _mm512_mul_pd(_mm512_set1_pd(mi), inv3);
+        let axj = _mm512_loadu_pd(b.ax.as_ptr().add(bp));
+        _mm512_storeu_pd(b.ax.as_mut_ptr().add(bp), _mm512_fnmadd_pd(fm, dx, axj));
+        let ayj = _mm512_loadu_pd(b.ay.as_ptr().add(bp));
+        _mm512_storeu_pd(b.ay.as_mut_ptr().add(bp), _mm512_fnmadd_pd(fm, dy, ayj));
+        let azj = _mm512_loadu_pd(b.az.as_ptr().add(bp));
+        _mm512_storeu_pd(b.az.as_mut_ptr().add(bp), _mm512_fnmadd_pd(fm, dz, azj));
+        let pj = _mm512_loadu_pd(b.pot.as_ptr().add(bp));
+        _mm512_storeu_pd(
+            b.pot.as_mut_ptr().add(bp),
+            _mm512_fmadd_pd(_mm512_set1_pd(mi), inv, pj),
+        );
+        jj += 8;
+    }
+    if jj < b_count {
+        let rem = b_count - jj;
+        let k = ((1u32 << rem) - 1) as __mmask8;
+        let bp = b_first + jj;
+        let xb = _mm512_maskz_loadu_pd(k, b.x.as_ptr().add(bp));
+        let yb = _mm512_maskz_loadu_pd(k, b.y.as_ptr().add(bp));
+        let zb = _mm512_maskz_loadu_pd(k, b.z.as_ptr().add(bp));
+        let mb = _mm512_maskz_loadu_pd(k, b.m.as_ptr().add(bp));
+        let dx = _mm512_sub_pd(xb, xi);
+        let dy = _mm512_sub_pd(yb, yi);
+        let dz = _mm512_sub_pd(zb, zi);
+        let r2 = _mm512_fmadd_pd(dz, dz, _mm512_fmadd_pd(dy, dy, _mm512_mul_pd(dx, dx)));
+        let inv = _mm512_rsqrt14_pd(r2);
+        let inv = _mm512_mul_pd(
+            _mm512_mul_pd(inv, _mm512_fnmadd_pd(_mm512_mul_pd(inv, inv), r2, three)),
+            half,
+        );
+        let inv = _mm512_mul_pd(
+            _mm512_mul_pd(inv, _mm512_fnmadd_pd(_mm512_mul_pd(inv, inv), r2, three)),
+            half,
+        );
+        let inv3 = _mm512_mul_pd(_mm512_mul_pd(inv, inv), inv);
+        let f = _mm512_mul_pd(mb, inv3);
+        axacc = _mm512_mask3_fmadd_pd(f, dx, axacc, k);
+        ayacc = _mm512_mask3_fmadd_pd(f, dy, ayacc, k);
+        azacc = _mm512_mask3_fmadd_pd(f, dz, azacc, k);
+        potacc = _mm512_mask3_fmadd_pd(mb, inv, potacc, k);
+        let fm = _mm512_mul_pd(_mm512_set1_pd(mi), inv3);
+        let axj = _mm512_maskz_loadu_pd(k, b.ax.as_ptr().add(bp));
+        let axj = _mm512_mask_sub_pd(axj, k, axj, _mm512_mul_pd(fm, dx));
+        _mm512_mask_storeu_pd(b.ax.as_mut_ptr().add(bp), k, axj);
+        let ayj = _mm512_maskz_loadu_pd(k, b.ay.as_ptr().add(bp));
+        let ayj = _mm512_mask_sub_pd(ayj, k, ayj, _mm512_mul_pd(fm, dy));
+        _mm512_mask_storeu_pd(b.ay.as_mut_ptr().add(bp), k, ayj);
+        let azj = _mm512_maskz_loadu_pd(k, b.az.as_ptr().add(bp));
+        let azj = _mm512_mask_sub_pd(azj, k, azj, _mm512_mul_pd(fm, dz));
+        _mm512_mask_storeu_pd(b.az.as_mut_ptr().add(bp), k, azj);
+        let pj = _mm512_maskz_loadu_pd(k, b.pot.as_ptr().add(bp));
+        let pj = _mm512_mask_add_pd(pj, k, pj, _mm512_mul_pd(_mm512_set1_pd(mi), inv));
+        _mm512_mask_storeu_pd(b.pot.as_mut_ptr().add(bp), k, pj);
+    }
+    b.ax[ai] += hsum512(axacc);
+    b.ay[ai] += hsum512(ayacc);
+    b.az[ai] += hsum512(azacc);
+    b.pot[ai] += hsum512(potacc);
+}
+
+/// AVX-512 FP64 kernel between two leaf cells (all i × j pairs). Two source
+/// rows share each target load/store; a masked tail handles the last chunk.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn p2p_pair_avx512(
@@ -250,78 +444,214 @@ unsafe fn p2p_pair_avx512(
     let three = _mm512_set1_pd(3.0);
     let half = _mm512_set1_pd(0.5);
     let zero = _mm512_setzero_pd();
-    for i in 0..a_count {
-        let xi = _mm512_set1_pd(b.x[a_first + i]);
-        let yi = _mm512_set1_pd(b.y[a_first + i]);
-        let zi = _mm512_set1_pd(b.z[a_first + i]);
-        let mi = b.m[a_first + i];
-        let mut axacc = zero;
-        let mut ayacc = zero;
-        let mut azacc = zero;
-        let mut potacc = zero;
+    let mut i = 0usize;
+    while i + 2 <= a_count {
+        let i0 = a_first + i;
+        let i1 = i0 + 1;
+        let x0 = _mm512_set1_pd(b.x[i0]);
+        let y0 = _mm512_set1_pd(b.y[i0]);
+        let z0 = _mm512_set1_pd(b.z[i0]);
+        let m0 = _mm512_set1_pd(b.m[i0]);
+        let x1 = _mm512_set1_pd(b.x[i1]);
+        let y1 = _mm512_set1_pd(b.y[i1]);
+        let z1 = _mm512_set1_pd(b.z[i1]);
+        let m1 = _mm512_set1_pd(b.m[i1]);
+        let mut a0x = zero;
+        let mut a0y = zero;
+        let mut a0z = zero;
+        let mut p0 = zero;
+        let mut a1x = zero;
+        let mut a1y = zero;
+        let mut a1z = zero;
+        let mut p1 = zero;
         let mut jj = 0usize;
         while jj + 8 <= b_count {
-            let xb = _mm512_loadu_pd(b.x.as_ptr().add(b_first + jj));
-            let yb = _mm512_loadu_pd(b.y.as_ptr().add(b_first + jj));
-            let zb = _mm512_loadu_pd(b.z.as_ptr().add(b_first + jj));
-            let mb = _mm512_loadu_pd(b.m.as_ptr().add(b_first + jj));
-            let dx = _mm512_sub_pd(xb, xi);
-            let dy = _mm512_sub_pd(yb, yi);
-            let dz = _mm512_sub_pd(zb, zi);
-            let r2 = _mm512_fmadd_pd(dz, dz, _mm512_fmadd_pd(dy, dy, _mm512_mul_pd(dx, dx)));
-            let inv = _mm512_rsqrt14_pd(r2);
-            let inv = _mm512_mul_pd(
-                _mm512_mul_pd(inv, _mm512_fnmadd_pd(_mm512_mul_pd(inv, inv), r2, three)),
+            let bp = b_first + jj;
+            let xb = _mm512_loadu_pd(b.x.as_ptr().add(bp));
+            let yb = _mm512_loadu_pd(b.y.as_ptr().add(bp));
+            let zb = _mm512_loadu_pd(b.z.as_ptr().add(bp));
+            let mb = _mm512_loadu_pd(b.m.as_ptr().add(bp));
+
+            let dx0 = _mm512_sub_pd(xb, x0);
+            let dy0 = _mm512_sub_pd(yb, y0);
+            let dz0 = _mm512_sub_pd(zb, z0);
+            let r20 = _mm512_fmadd_pd(dz0, dz0, _mm512_fmadd_pd(dy0, dy0, _mm512_mul_pd(dx0, dx0)));
+            let inv0 = _mm512_rsqrt14_pd(r20);
+            let inv0 = _mm512_mul_pd(
+                _mm512_mul_pd(
+                    inv0,
+                    _mm512_fnmadd_pd(_mm512_mul_pd(inv0, inv0), r20, three),
+                ),
                 half,
             );
-            let inv = _mm512_mul_pd(
-                _mm512_mul_pd(inv, _mm512_fnmadd_pd(_mm512_mul_pd(inv, inv), r2, three)),
+            let inv0 = _mm512_mul_pd(
+                _mm512_mul_pd(
+                    inv0,
+                    _mm512_fnmadd_pd(_mm512_mul_pd(inv0, inv0), r20, three),
+                ),
                 half,
             );
-            let inv3 = _mm512_mul_pd(_mm512_mul_pd(inv, inv), inv);
-            let f = _mm512_mul_pd(mb, inv3);
-            axacc = _mm512_fmadd_pd(f, dx, axacc);
-            ayacc = _mm512_fmadd_pd(f, dy, ayacc);
-            azacc = _mm512_fmadd_pd(f, dz, azacc);
-            potacc = _mm512_fmadd_pd(mb, inv, potacc);
-            let fm = _mm512_set1_pd(mi);
-            let fm = _mm512_mul_pd(fm, inv3);
-            let axj = _mm512_loadu_pd(b.ax.as_ptr().add(b_first + jj));
-            let axj = _mm512_fnmadd_pd(fm, dx, axj);
-            _mm512_storeu_pd(b.ax.as_mut_ptr().add(b_first + jj), axj);
-            let ayj = _mm512_loadu_pd(b.ay.as_ptr().add(b_first + jj));
-            let ayj = _mm512_fnmadd_pd(fm, dy, ayj);
-            _mm512_storeu_pd(b.ay.as_mut_ptr().add(b_first + jj), ayj);
-            let azj = _mm512_loadu_pd(b.az.as_ptr().add(b_first + jj));
-            let azj = _mm512_fnmadd_pd(fm, dz, azj);
-            _mm512_storeu_pd(b.az.as_mut_ptr().add(b_first + jj), azj);
-            let pj = _mm512_loadu_pd(b.pot.as_ptr().add(b_first + jj));
-            let pj = _mm512_fmadd_pd(_mm512_set1_pd(mi), inv, pj);
-            _mm512_storeu_pd(b.pot.as_mut_ptr().add(b_first + jj), pj);
+            let inv30 = _mm512_mul_pd(_mm512_mul_pd(inv0, inv0), inv0);
+            let f0 = _mm512_mul_pd(mb, inv30);
+            a0x = _mm512_fmadd_pd(f0, dx0, a0x);
+            a0y = _mm512_fmadd_pd(f0, dy0, a0y);
+            a0z = _mm512_fmadd_pd(f0, dz0, a0z);
+            p0 = _mm512_fmadd_pd(mb, inv0, p0);
+            let fm0 = _mm512_mul_pd(m0, inv30);
+            let mut dax = _mm512_mul_pd(fm0, dx0);
+            let mut day = _mm512_mul_pd(fm0, dy0);
+            let mut daz = _mm512_mul_pd(fm0, dz0);
+            let mut dpot = _mm512_mul_pd(m0, inv0);
+
+            let dx1 = _mm512_sub_pd(xb, x1);
+            let dy1 = _mm512_sub_pd(yb, y1);
+            let dz1 = _mm512_sub_pd(zb, z1);
+            let r21 = _mm512_fmadd_pd(dz1, dz1, _mm512_fmadd_pd(dy1, dy1, _mm512_mul_pd(dx1, dx1)));
+            let inv1 = _mm512_rsqrt14_pd(r21);
+            let inv1 = _mm512_mul_pd(
+                _mm512_mul_pd(
+                    inv1,
+                    _mm512_fnmadd_pd(_mm512_mul_pd(inv1, inv1), r21, three),
+                ),
+                half,
+            );
+            let inv1 = _mm512_mul_pd(
+                _mm512_mul_pd(
+                    inv1,
+                    _mm512_fnmadd_pd(_mm512_mul_pd(inv1, inv1), r21, three),
+                ),
+                half,
+            );
+            let inv31 = _mm512_mul_pd(_mm512_mul_pd(inv1, inv1), inv1);
+            let f1 = _mm512_mul_pd(mb, inv31);
+            a1x = _mm512_fmadd_pd(f1, dx1, a1x);
+            a1y = _mm512_fmadd_pd(f1, dy1, a1y);
+            a1z = _mm512_fmadd_pd(f1, dz1, a1z);
+            p1 = _mm512_fmadd_pd(mb, inv1, p1);
+            let fm1 = _mm512_mul_pd(m1, inv31);
+            dax = _mm512_fmadd_pd(fm1, dx1, dax);
+            day = _mm512_fmadd_pd(fm1, dy1, day);
+            daz = _mm512_fmadd_pd(fm1, dz1, daz);
+            dpot = _mm512_fmadd_pd(m1, inv1, dpot);
+
+            let axj = _mm512_loadu_pd(b.ax.as_ptr().add(bp));
+            _mm512_storeu_pd(b.ax.as_mut_ptr().add(bp), _mm512_sub_pd(axj, dax));
+            let ayj = _mm512_loadu_pd(b.ay.as_ptr().add(bp));
+            _mm512_storeu_pd(b.ay.as_mut_ptr().add(bp), _mm512_sub_pd(ayj, day));
+            let azj = _mm512_loadu_pd(b.az.as_ptr().add(bp));
+            _mm512_storeu_pd(b.az.as_mut_ptr().add(bp), _mm512_sub_pd(azj, daz));
+            let pj = _mm512_loadu_pd(b.pot.as_ptr().add(bp));
+            _mm512_storeu_pd(b.pot.as_mut_ptr().add(bp), _mm512_add_pd(pj, dpot));
             jj += 8;
         }
-        for j in jj..b_count {
-            let dx = b.x[b_first + j] - b.x[a_first + i];
-            let dy = b.y[b_first + j] - b.y[a_first + i];
-            let dz = b.z[b_first + j] - b.z[a_first + i];
-            let r2 = dx * dx + dy * dy + dz * dz;
-            let inv = 1.0 / r2.sqrt();
-            let inv3 = inv * inv * inv;
-            let mj = b.m[b_first + j];
-            b.ax[a_first + i] += mj * inv3 * dx;
-            b.ay[a_first + i] += mj * inv3 * dy;
-            b.az[a_first + i] += mj * inv3 * dz;
-            b.pot[a_first + i] += mj * inv;
-            let fm = mi * inv3;
-            b.ax[b_first + j] -= fm * dx;
-            b.ay[b_first + j] -= fm * dy;
-            b.az[b_first + j] -= fm * dz;
-            b.pot[b_first + j] += mi * inv;
+        if jj < b_count {
+            let rem = b_count - jj;
+            let k = ((1u32 << rem) - 1) as __mmask8;
+            let bp = b_first + jj;
+            let xb = _mm512_maskz_loadu_pd(k, b.x.as_ptr().add(bp));
+            let yb = _mm512_maskz_loadu_pd(k, b.y.as_ptr().add(bp));
+            let zb = _mm512_maskz_loadu_pd(k, b.z.as_ptr().add(bp));
+            let mb = _mm512_maskz_loadu_pd(k, b.m.as_ptr().add(bp));
+
+            let dx0 = _mm512_sub_pd(xb, x0);
+            let dy0 = _mm512_sub_pd(yb, y0);
+            let dz0 = _mm512_sub_pd(zb, z0);
+            let r20 = _mm512_fmadd_pd(dz0, dz0, _mm512_fmadd_pd(dy0, dy0, _mm512_mul_pd(dx0, dx0)));
+            let inv0 = _mm512_rsqrt14_pd(r20);
+            let inv0 = _mm512_mul_pd(
+                _mm512_mul_pd(
+                    inv0,
+                    _mm512_fnmadd_pd(_mm512_mul_pd(inv0, inv0), r20, three),
+                ),
+                half,
+            );
+            let inv0 = _mm512_mul_pd(
+                _mm512_mul_pd(
+                    inv0,
+                    _mm512_fnmadd_pd(_mm512_mul_pd(inv0, inv0), r20, three),
+                ),
+                half,
+            );
+            let inv30 = _mm512_mul_pd(_mm512_mul_pd(inv0, inv0), inv0);
+            let f0 = _mm512_mul_pd(mb, inv30);
+            a0x = _mm512_mask3_fmadd_pd(f0, dx0, a0x, k);
+            a0y = _mm512_mask3_fmadd_pd(f0, dy0, a0y, k);
+            a0z = _mm512_mask3_fmadd_pd(f0, dz0, a0z, k);
+            p0 = _mm512_mask3_fmadd_pd(mb, inv0, p0, k);
+            let fm0 = _mm512_mul_pd(m0, inv30);
+            let mut dax = _mm512_mul_pd(fm0, dx0);
+            let mut day = _mm512_mul_pd(fm0, dy0);
+            let mut daz = _mm512_mul_pd(fm0, dz0);
+            let mut dpot = _mm512_mul_pd(m0, inv0);
+
+            let dx1 = _mm512_sub_pd(xb, x1);
+            let dy1 = _mm512_sub_pd(yb, y1);
+            let dz1 = _mm512_sub_pd(zb, z1);
+            let r21 = _mm512_fmadd_pd(dz1, dz1, _mm512_fmadd_pd(dy1, dy1, _mm512_mul_pd(dx1, dx1)));
+            let inv1 = _mm512_rsqrt14_pd(r21);
+            let inv1 = _mm512_mul_pd(
+                _mm512_mul_pd(
+                    inv1,
+                    _mm512_fnmadd_pd(_mm512_mul_pd(inv1, inv1), r21, three),
+                ),
+                half,
+            );
+            let inv1 = _mm512_mul_pd(
+                _mm512_mul_pd(
+                    inv1,
+                    _mm512_fnmadd_pd(_mm512_mul_pd(inv1, inv1), r21, three),
+                ),
+                half,
+            );
+            let inv31 = _mm512_mul_pd(_mm512_mul_pd(inv1, inv1), inv1);
+            let f1 = _mm512_mul_pd(mb, inv31);
+            a1x = _mm512_mask3_fmadd_pd(f1, dx1, a1x, k);
+            a1y = _mm512_mask3_fmadd_pd(f1, dy1, a1y, k);
+            a1z = _mm512_mask3_fmadd_pd(f1, dz1, a1z, k);
+            p1 = _mm512_mask3_fmadd_pd(mb, inv1, p1, k);
+            let fm1 = _mm512_mul_pd(m1, inv31);
+            dax = _mm512_fmadd_pd(fm1, dx1, dax);
+            day = _mm512_fmadd_pd(fm1, dy1, day);
+            daz = _mm512_fmadd_pd(fm1, dz1, daz);
+            dpot = _mm512_fmadd_pd(m1, inv1, dpot);
+
+            let axj = _mm512_maskz_loadu_pd(k, b.ax.as_ptr().add(bp));
+            _mm512_mask_storeu_pd(
+                b.ax.as_mut_ptr().add(bp),
+                k,
+                _mm512_mask_sub_pd(axj, k, axj, dax),
+            );
+            let ayj = _mm512_maskz_loadu_pd(k, b.ay.as_ptr().add(bp));
+            _mm512_mask_storeu_pd(
+                b.ay.as_mut_ptr().add(bp),
+                k,
+                _mm512_mask_sub_pd(ayj, k, ayj, day),
+            );
+            let azj = _mm512_maskz_loadu_pd(k, b.az.as_ptr().add(bp));
+            _mm512_mask_storeu_pd(
+                b.az.as_mut_ptr().add(bp),
+                k,
+                _mm512_mask_sub_pd(azj, k, azj, daz),
+            );
+            let pj = _mm512_maskz_loadu_pd(k, b.pot.as_ptr().add(bp));
+            _mm512_mask_storeu_pd(
+                b.pot.as_mut_ptr().add(bp),
+                k,
+                _mm512_mask_add_pd(pj, k, pj, dpot),
+            );
         }
-        b.ax[a_first + i] += hsum512(axacc);
-        b.ay[a_first + i] += hsum512(ayacc);
-        b.az[a_first + i] += hsum512(azacc);
-        b.pot[a_first + i] += hsum512(potacc);
+        b.ax[i0] += hsum512(a0x);
+        b.ay[i0] += hsum512(a0y);
+        b.az[i0] += hsum512(a0z);
+        b.pot[i0] += hsum512(p0);
+        b.ax[i1] += hsum512(a1x);
+        b.ay[i1] += hsum512(a1y);
+        b.az[i1] += hsum512(a1z);
+        b.pot[i1] += hsum512(p1);
+        i += 2;
+    }
+    if i < a_count {
+        p2p_pair_row_avx512(b, a_first + i, b_first, b_count, three, half);
     }
 }
 
@@ -417,6 +747,74 @@ mod tests {
                     < 1e-12 * (1.0 + ref_.pot[k].abs() + simd.pot[k].abs()),
                 "pot[{k}]"
             );
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn avx512_self_matches_scalar_all_counts() {
+        if !std::is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        let n = 128;
+        let parts = plummer(n, [0.0; 3], 5);
+        let tree = crate::tree::Octree::build(&parts, n);
+        let b = Bodies::from_parts(&parts, &tree.order);
+        for count in 1..=n {
+            let mut r = b.clone();
+            let mut s = b.clone();
+            p2p_self_scalar(&mut r, 0, count);
+            unsafe { p2p_self_avx512(&mut s, 0, count) };
+            for k in 0..count {
+                let tol = 1e-12 * (1.0 + r.ax[k].abs() + s.ax[k].abs());
+                assert!((r.ax[k] - s.ax[k]).abs() < tol, "count={count} ax[{k}]");
+                assert!((r.ay[k] - s.ay[k]).abs() < tol, "count={count} ay[{k}]");
+                assert!((r.az[k] - s.az[k]).abs() < tol, "count={count} az[{k}]");
+                assert!(
+                    (r.pot[k] - s.pot[k]).abs() < 1e-12 * (1.0 + r.pot[k].abs() + s.pot[k].abs()),
+                    "count={count} pot[{k}]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn avx512_pair_matches_scalar_all_counts() {
+        if !std::is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        let n = 128;
+        let parts = plummer(n, [0.0; 3], 9);
+        let tree = crate::tree::Octree::build(&parts, n);
+        let b = Bodies::from_parts(&parts, &tree.order);
+        for a_count in 1..=33 {
+            for b_count in 1..=33 {
+                let mut r = b.clone();
+                let mut s = b.clone();
+                p2p_pair_scalar(&mut r, 0, a_count, 40, b_count);
+                unsafe { p2p_pair_avx512(&mut s, 0, a_count, 40, b_count) };
+                for k in 0..n {
+                    let tol = 1e-12 * (1.0 + r.ax[k].abs() + s.ax[k].abs());
+                    assert!(
+                        (r.ax[k] - s.ax[k]).abs() < tol,
+                        "a={a_count} b={b_count} ax[{k}]"
+                    );
+                    assert!(
+                        (r.ay[k] - s.ay[k]).abs() < tol,
+                        "a={a_count} b={b_count} ay[{k}]"
+                    );
+                    assert!(
+                        (r.az[k] - s.az[k]).abs() < tol,
+                        "a={a_count} b={b_count} az[{k}]"
+                    );
+                    assert!(
+                        (r.pot[k] - s.pot[k]).abs()
+                            < 1e-12 * (1.0 + r.pot[k].abs() + s.pot[k].abs()),
+                        "a={a_count} b={b_count} pot[{k}]"
+                    );
+                }
+            }
         }
     }
 

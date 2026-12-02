@@ -9,9 +9,25 @@ use fmm::fmm::Fmm;
 use fmm::models::plummer;
 use std::time::Instant;
 
-fn time_fmm(parts: &[fmm::models::Particle], p: usize, eps: f64, nthreads: usize) -> f64 {
+fn n_leaf_setting(cli: Option<&String>) -> usize {
+    cli.and_then(|s| s.parse().ok())
+        .or_else(|| {
+            std::env::var("FMM_N_LEAF")
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or(96)
+}
+
+fn time_fmm(
+    parts: &[fmm::models::Particle],
+    p: usize,
+    eps: f64,
+    nthreads: usize,
+    n_leaf: usize,
+) -> f64 {
     // Warmup.
-    let f = Fmm::new(parts, p, eps, 16);
+    let f = Fmm::new(parts, p, eps, n_leaf);
     f.run_threaded(parts, nthreads);
     // Best of 2 timed runs.
     let mut best = f64::INFINITY;
@@ -465,7 +481,7 @@ fn main() {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(1_000_000);
         let nt: usize = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(8);
-        let nleaf: usize = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(16);
+        let nleaf: usize = args.get(7).and_then(|s| s.parse().ok()).unwrap_or(96);
         p2p_bench(n, nt, nleaf);
         return;
     }
@@ -497,7 +513,7 @@ fn main() {
         let nleaf: usize = args
             .get(6)
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(16);
+            .unwrap_or(96);
         let mut parts = plummer(n, [0.0; 3], 42);
         // Jiggle positions so the second build sees different input.
         for (i, p) in parts.iter_mut().enumerate() {
@@ -533,7 +549,7 @@ fn main() {
     if let Some(np) = args.get(4) {
         if let Ok(n) = np.parse::<usize>() {
             if n < 1000 {
-                sweep(max_n, p, eps, n, avx);
+                sweep(max_n, p, eps, n, avx, n_leaf_setting(args.get(5)));
                 return;
             }
             profile(
@@ -543,17 +559,25 @@ fn main() {
                 args.get(5)
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(default_threads),
+                n_leaf_setting(args.get(6)),
             );
             return;
         }
     }
-    sweep(max_n, p, eps, default_threads, avx);
+    sweep(
+        max_n,
+        p,
+        eps,
+        default_threads,
+        avx,
+        n_leaf_setting(args.get(5)),
+    );
     return;
 }
 
-fn profile(n: usize, p: usize, eps: f64, nthreads: usize) {
+fn profile(n: usize, p: usize, eps: f64, nthreads: usize, n_leaf: usize) {
     let parts = plummer(n, [0.0; 3], 42);
-    let f = Fmm::new(&parts, p, eps, 16);
+    let f = Fmm::new(&parts, p, eps, n_leaf);
     for pass in 0..2 {
         let t0 = Instant::now();
         let tree = &f.tree;
@@ -629,7 +653,7 @@ fn profile(n: usize, p: usize, eps: f64, nthreads: usize) {
         }
         let t6 = Instant::now();
         if pass == 1 {
-            println!("profile N={n} p={p} eps={eps} nthreads={nthreads}: tree-build+clone {:.4}s, moments {:.4}s, prepass/mac {:.4}s, walk {:.4}s, l2l {:.4}s, l2p+scatter {:.4}s, total {:.4}s",
+            println!("profile N={n} p={p} eps={eps} nthreads={nthreads} n_leaf={n_leaf}: tree-build+clone {:.4}s, moments {:.4}s, prepass/mac {:.4}s, walk {:.4}s, l2l {:.4}s, l2p+scatter {:.4}s, total {:.4}s",
                     (t1 - t0).as_secs_f64(), (t2 - t1).as_secs_f64(), (t3 - t2).as_secs_f64(),
                     (t4 - t3).as_secs_f64(), (t5 - t4).as_secs_f64(), (t6 - t5).as_secs_f64(), (t6 - t0).as_secs_f64());
             let (pop, acc, m2l, s2, p2, m2l_ops) = fmm::walk::walk_counts();
@@ -640,9 +664,9 @@ fn profile(n: usize, p: usize, eps: f64, nthreads: usize) {
     }
 }
 
-// Sweep mode: fmm-bench [max_n] [p] [eps] [nthreads]
-fn sweep(max_n: usize, p: usize, eps: f64, nthreads: usize, avx: bool) {
-    println!("FMM O(N) scaling sweep  (p={p}, eps={eps}, n_leaf=16, avx512={avx}, nthreads={nthreads}, best-of-2)");
+// Sweep mode: fmm-bench [max_n] [p] [eps] [nthreads] [n_leaf]
+fn sweep(max_n: usize, p: usize, eps: f64, nthreads: usize, avx: bool, n_leaf: usize) {
+    println!("FMM O(N) scaling sweep  (p={p}, eps={eps}, n_leaf={n_leaf}, avx512={avx}, nthreads={nthreads}, best-of-2)");
 
     let ns: Vec<usize> = vec![1_000, 3_000, 10_000, 30_000, 100_000, 300_000, 1_000_000]
         .into_iter()
@@ -655,8 +679,8 @@ fn sweep(max_n: usize, p: usize, eps: f64, nthreads: usize, avx: bool) {
     );
     for &n in &ns {
         let parts = plummer(n, [0.0; 3], 42);
-        let t = time_fmm(&parts, p, eps, nthreads);
-        let f = Fmm::new(&parts, p, eps, 16);
+        let t = time_fmm(&parts, p, eps, nthreads, n_leaf);
+        let f = Fmm::new(&parts, p, eps, n_leaf);
         let res = f.run(&parts);
         let (max_s, rms_s) = if n <= 10_000 {
             let (a_ref, _) = direct(&parts);
@@ -684,7 +708,7 @@ fn sweep(max_n: usize, p: usize, eps: f64, nthreads: usize, avx: bool) {
         for &n in &[1_000usize, 3_000, 10_000] {
             let parts = plummer(n, [0.0; 3], 42);
             let td = time_direct(&parts);
-            let tf = time_fmm(&parts, p, eps, nthreads);
+            let tf = time_fmm(&parts, p, eps, nthreads, n_leaf);
             println!(
                 "  N={n:>7}: direct {td:8.4}s  FMM {tf:8.4}s  speedup {:.1}x",
                 td / tf

@@ -13,7 +13,11 @@ use fmm::models::{hernquist, plummer};
 fn exit_gate_force_compare_n1e4() {
     let n = 10_000;
     let parts = plummer(n, [0.0; 3], 2024);
-    let fmm = Fmm::new(&parts, 5, 1e-5, 32);
+    let n_leaf = std::env::var("FMM_EXIT_NLEAF")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(32);
+    let fmm = Fmm::new(&parts, 5, 1e-5, n_leaf);
     let res = fmm.run(&parts);
 
     let (a_ref, _) = direct(&parts);

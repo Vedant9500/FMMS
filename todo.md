@@ -1,5 +1,21 @@
 # TODO — remaining Phase-1 gates + session log
 
+## Session log — 2026-12-02: memory_fix Stage 1 (P2P masks + n_leaf)
+
+Implemented `memory_fix.md` Stage 1. `p2p_pair_avx512` unrolls source rows
+by 2 (one target load/store per two i); both pair and self kernels use
+masked AVX-512 final chunks (`_mm512_mask3_fmadd_pd` for accumulators —
+plain `mask_fmadd`'s first operand is also its merge source). Added
+`FMM_N_LEAF` / CLI n_leaf override to fmm-bench, energy_gate, exit_gate.
+
+Sweep N=1e6 p=8 eps=1e-5 8T: n_leaf 16 -> walk 5.64-6.21s, total 6.96s;
+n_leaf 64 -> walk 2.28-2.71s, total 3.27-4.00s; n_leaf 96 -> walk
+1.79-2.13s, total 3.08-3.82s (replay 1.61-1.79, record 0.33-0.42,
+prepass 1.15-1.54). Default n_leaf now 96 (prepass is the remaining
+penalty; Stage 3 should make larger leaves strictly better).
+Accuracy improves: N=10k rms_s 8.6e-6 @96 vs 3.8e-5 @16; exit gate
+1.16e-5 @96; energy smoke drift 3.9e-6. 37 unit + integration green.
+
 ## Session log — 2026-09-09: pipeline revert (secular runaway) + secular gate
 
 CORRECTION to the stutter entry below: the pipelined background refresh
