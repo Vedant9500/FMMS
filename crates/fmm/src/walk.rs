@@ -339,7 +339,15 @@ pub struct Recorded {
     pub merge_ms: u64,
 }
 
-pub fn record_pairs_par(
+/// Per-worker recorded pair lists (not merged), for the dst-CSR replay.
+pub struct RecordedSplit {
+    pub pair_lists: Vec<Vec<(u32, u32)>>,
+    pub p2p: Vec<(u32, u32)>,
+    pub tbodies: Vec<crate::bodies::Bodies>,
+    pub record_ms: u64,
+}
+
+pub fn record_pairs_par_split(
     bodies: &crate::bodies::Bodies,
     tree: &Octree,
     p: usize,
@@ -349,7 +357,7 @@ pub fn record_pairs_par(
     fmin: &[f64],
     moments: &[C],
     nthreads: usize,
-) -> Recorded {
+) -> RecordedSplit {
     let t_start = std::time::Instant::now();
     let mut workers: Vec<(Vec<(u32, u32)>, Vec<(u32, u32)>, crate::bodies::Bodies)> = (0..nthreads)
         .map(|_| {
@@ -394,7 +402,6 @@ pub fn record_pairs_par(
                         }
                     }
                     if batch.is_empty() {
-                        // Own stack empty: steal half of some victim's stack.
                         let mut stolen = false;
                         for v in 0..nthreads {
                             if v == i {
@@ -464,27 +471,96 @@ pub fn record_pairs_par(
         }
     });
 
-    // Merge recorded pairs.
     let t_record = t_start.elapsed().as_millis() as u64;
-    let npairs: usize = workers.iter().map(|(r, _, _)| r.len()).sum();
     let np2p: usize = workers.iter().map(|(_, r, _)| r.len()).sum();
-    let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(npairs);
     let mut p2p: Vec<(u32, u32)> = Vec::with_capacity(np2p);
+    let mut pair_lists: Vec<Vec<(u32, u32)>> = Vec::with_capacity(workers.len());
     for (r, rp, _) in &mut workers {
-        pairs.append(r);
+        pair_lists.push(std::mem::take(r));
         p2p.append(rp);
     }
     let tbodies: Vec<crate::bodies::Bodies> = workers.into_iter().map(|(_, _, tb)| tb).collect();
-    let t_merge = t_start.elapsed().as_millis() as u64 - t_record;
     T_RECORD_MS.store(t_record, Ordering::Relaxed);
-    T_MERGE_MS.store(t_merge, Ordering::Relaxed);
-    Recorded {
-        pairs,
+    T_MERGE_MS.store(0, Ordering::Relaxed);
+    RecordedSplit {
+        pair_lists,
         p2p,
         tbodies,
         record_ms: t_record,
+    }
+}
+
+pub fn record_pairs_par(
+    bodies: &crate::bodies::Bodies,
+    tree: &Octree,
+    p: usize,
+    eps: f64,
+    pows: &[f64],
+    binom: &[f64],
+    fmin: &[f64],
+    moments: &[C],
+    nthreads: usize,
+) -> Recorded {
+    let t_start = std::time::Instant::now();
+    let split = record_pairs_par_split(bodies, tree, p, eps, pows, binom, fmin, moments, nthreads);
+    let npairs: usize = split.pair_lists.iter().map(|l| l.len()).sum();
+    let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(npairs);
+    for l in split.pair_lists {
+        pairs.extend(l);
+    }
+    let t_merge = t_start.elapsed().as_millis() as u64 - split.record_ms;
+    T_MERGE_MS.store(t_merge, Ordering::Relaxed);
+    Recorded {
+        pairs,
+        p2p: split.p2p,
+        tbodies: split.tbodies,
+        record_ms: split.record_ms,
         merge_ms: t_merge,
     }
+}
+
+/// Directed CSR rows: `src[row_ptr[c]..row_ptr[c+1]]` are the source cells of
+/// `dst = c`. Every mutual pair contributes one entry to each endpoint.
+pub struct DstCsr {
+    pub row_ptr: Vec<usize>,
+    pub src: Vec<u32>,
+}
+
+/// Two-pass lock-free build of the directed CSR from per-worker pair lists.
+pub fn build_dst_csr(lists: &[Vec<(u32, u32)>], ncells: usize) -> DstCsr {
+    let nt = lists.len();
+    let mut counts = vec![0u32; nt * ncells];
+    for (t, list) in lists.iter().enumerate() {
+        let base = t * ncells;
+        for &(a, b) in list {
+            counts[base + a as usize] += 1;
+            counts[base + b as usize] += 1;
+        }
+    }
+    let mut row_ptr = vec![0usize; ncells + 1];
+    let mut cursor = vec![0u32; nt * ncells];
+    for c in 0..ncells {
+        let mut sum = 0usize;
+        for t in 0..nt {
+            let n = counts[t * ncells + c] as usize;
+            cursor[t * ncells + c] = (row_ptr[c] + sum) as u32;
+            sum += n;
+        }
+        row_ptr[c + 1] = row_ptr[c] + sum;
+    }
+    let mut src = vec![0u32; row_ptr[ncells]];
+    for (t, list) in lists.iter().enumerate() {
+        let base = t * ncells;
+        for &(a, b) in list {
+            let ia = base + a as usize;
+            src[cursor[ia] as usize] = b;
+            cursor[ia] += 1;
+            let ib = base + b as usize;
+            src[cursor[ib] as usize] = a;
+            cursor[ib] += 1;
+        }
+    }
+    DstCsr { row_ptr, src }
 }
 
 pub fn dual_walk_par(
@@ -621,6 +697,126 @@ pub fn dual_walk_par(
     T_REDUCE_MS.store(t_end - t_replay_done, Ordering::Relaxed);
 }
 
+/// Half-size parallel walk: record, build the directed dst-CSR, and replay
+/// one-sided M2L directly into disjoint shared `locals` rows. `locals` must
+/// be zeroed by the caller.
+pub fn dual_walk_par_half(
+    bodies: &mut crate::bodies::Bodies,
+    tree: &Octree,
+    p: usize,
+    eps: f64,
+    pows: &[f64],
+    binom: &[f64],
+    fmin: &[f64],
+    moments: &crate::harmonic::HalfExp,
+    locals: &mut crate::harmonic::HalfExp,
+    nthreads: usize,
+) {
+    let dh = crate::harmonic::dim_half(p);
+    let ncells = tree.cells.len();
+    let n = bodies.x.len();
+    let t_start = std::time::Instant::now();
+
+    let split = record_pairs_par_split(bodies, tree, p, eps, pows, binom, fmin, &[], nthreads);
+    let t_record = split.record_ms;
+    let workers = split.tbodies;
+    let npairs: usize = split.pair_lists.iter().map(|l| l.len()).sum();
+    let csr = build_dst_csr(&split.pair_lists, ncells);
+    let t_part = t_start.elapsed().as_millis() as u64 - t_record;
+    drop(split.pair_lists);
+
+    let total = csr.row_ptr[ncells];
+    let target = total.div_ceil(nthreads.max(1));
+    let mut bounds: Vec<usize> = vec![0];
+    let mut acc = 0usize;
+    for c in 0..ncells {
+        acc += csr.row_ptr[c + 1] - csr.row_ptr[c];
+        if acc >= target && bounds.len() < nthreads {
+            bounds.push(c + 1);
+            acc = 0;
+        }
+    }
+    bounds.push(ncells);
+    let nb = bounds.len() - 1;
+    let re = crate::SendPtr(locals.re.as_mut_ptr());
+    let im = crate::SendPtr(locals.im.as_mut_ptr());
+    std::thread::scope(|s| {
+        for j in 0..nb {
+            let lo = bounds[j];
+            let hi = bounds[j + 1];
+            if hi <= lo {
+                continue;
+            }
+            let re = crate::SendPtr(re.ptr());
+            let im = crate::SendPtr(im.ptr());
+            let mut scratch = crate::m2l8::Scratch::new(p);
+            let csr = &csr;
+            s.spawn(move || {
+                let lre = unsafe {
+                    std::slice::from_raw_parts_mut(re.ptr().add(lo * dh), (hi - lo) * dh)
+                };
+                let lim = unsafe {
+                    std::slice::from_raw_parts_mut(im.ptr().add(lo * dh), (hi - lo) * dh)
+                };
+                for c in lo..hi {
+                    let a = csr.row_ptr[c];
+                    let b = csr.row_ptr[c + 1];
+                    if a == b {
+                        continue;
+                    }
+                    let o = (c - lo) * dh;
+                    crate::m2l8::m2l_row(
+                        tree,
+                        c,
+                        &csr.src[a..b],
+                        &moments.re,
+                        &moments.im,
+                        &mut lre[o..o + dh],
+                        &mut lim[o..o + dh],
+                        p,
+                        &mut scratch,
+                    );
+                }
+            });
+        }
+    });
+    let t_replay_done = t_start.elapsed().as_millis() as u64;
+
+    {
+        let chunk = n.div_ceil(nthreads.max(1));
+        let bax = crate::SendPtr(bodies.ax.as_mut_ptr());
+        let bay = crate::SendPtr(bodies.ay.as_mut_ptr());
+        let baz = crate::SendPtr(bodies.az.as_mut_ptr());
+        let bpot = crate::SendPtr(bodies.pot.as_mut_ptr());
+        let workers = &workers;
+        std::thread::scope(|s| {
+            for k0 in (0..n).step_by(chunk.max(1)) {
+                let k1 = (k0 + chunk).min(n);
+                let (bax, bay, baz, bpot) = (
+                    crate::SendPtr(bax.ptr()),
+                    crate::SendPtr(bay.ptr()),
+                    crate::SendPtr(baz.ptr()),
+                    crate::SendPtr(bpot.ptr()),
+                );
+                s.spawn(move || unsafe {
+                    for k in k0..k1 {
+                        *bax.ptr().add(k) += workers.iter().map(|tb| tb.ax[k]).sum::<f64>();
+                        *bay.ptr().add(k) += workers.iter().map(|tb| tb.ay[k]).sum::<f64>();
+                        *baz.ptr().add(k) += workers.iter().map(|tb| tb.az[k]).sum::<f64>();
+                        *bpot.ptr().add(k) += workers.iter().map(|tb| tb.pot[k]).sum::<f64>();
+                    }
+                });
+            }
+        });
+    }
+    let t_end = t_start.elapsed().as_millis() as u64;
+    T_PART_MS.store(t_part, Ordering::Relaxed);
+    T_ALLOC_MS.store(0, Ordering::Relaxed);
+    T_REPLAY_MS.store(t_replay_done - t_record - t_part, Ordering::Relaxed);
+    T_REDUCE_MS.store(t_end - t_replay_done, Ordering::Relaxed);
+    let _ = npairs;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,6 +853,110 @@ mod tests {
         }
         pairs.sort_unstable();
         assert_eq!(pairs, sorted);
+    }
+
+    #[test]
+    fn dst_csr_matches_directed_pairs() {
+        let ncells = 64;
+        let mut lists: Vec<Vec<(u32, u32)>> = vec![Vec::new(); 3];
+        let mut rng = 987654321u64;
+        let mut next = move || {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 33) as u32 % ncells as u32
+        };
+        for t in 0..3 {
+            for _ in 0..500 {
+                let a = next();
+                let b = next();
+                if a != b {
+                    lists[t].push((a, b));
+                }
+            }
+        }
+        let csr = build_dst_csr(&lists, ncells);
+        let mut want: Vec<Vec<u32>> = vec![Vec::new(); ncells];
+        for l in &lists {
+            for &(a, b) in l {
+                want[a as usize].push(b);
+                want[b as usize].push(a);
+            }
+        }
+        assert_eq!(
+            csr.row_ptr[ncells],
+            2 * lists.iter().map(|l| l.len()).sum::<usize>()
+        );
+        for c in 0..ncells {
+            let mut got = csr.src[csr.row_ptr[c]..csr.row_ptr[c + 1]].to_vec();
+            got.sort_unstable();
+            want[c].sort_unstable();
+            assert_eq!(got, want[c], "row {c}");
+        }
+    }
+
+    #[test]
+    fn parallel_half_matches_serial() {
+        let n = 2048;
+        let (p, eps, n_leaf, nthreads) = (8, 1e-5, 32, 8);
+        let parts = plummer(n, [0.0; 3], 77);
+        let tree = Octree::build(&parts, n_leaf);
+        let ncells = tree.cells.len();
+        let d = dim(p);
+        let bodies0 = Bodies::from_parts(&parts, &tree.order);
+        let mut moments = vec![C::ZERO; ncells * d];
+        crate::moments::compute_moments(&bodies0, &tree, p, &mut moments);
+        let pows = crate::moments::multipole_power(&moments, ncells, p);
+        let binom = crate::moments::binomials(p);
+        let (_, fmin) = crate::mac::f_prepass(&bodies0, &tree);
+
+        let mut bs = bodies0.clone();
+        let mut ls = vec![C::ZERO; ncells * d];
+        dual_walk(
+            &mut bs, &tree, p, eps, &pows, &binom, &fmin, &moments, &mut ls, None,
+        );
+
+        let mut half = crate::harmonic::HalfExp::zeros(ncells, p);
+        crate::moments::compute_moments_half(&bodies0, &tree, p, &mut half);
+        let hpows = crate::moments::multipole_power_half(&half, ncells, p);
+        let mut bp = bodies0.clone();
+        let mut lp = crate::harmonic::HalfExp::zeros(ncells, p);
+        dual_walk_par_half(
+            &mut bp, &tree, p, eps, &hpows, &binom, &fmin, &half, &mut lp, nthreads,
+        );
+
+        let dh = crate::harmonic::dim_half(p);
+        for c in 0..ncells {
+            for ni in 0..=p {
+                for m in 0..=ni {
+                    let a = ls[c * d + crate::harmonic::idx(ni, m as i32)];
+                    let b = lp.get(c, ni, m as i32, p);
+                    let tol = 1e-6 * (1.0 + a.re.abs() + b.re.abs() + a.im.abs() + b.im.abs());
+                    assert!(
+                        (a.re - b.re).abs() < tol && (a.im - b.im).abs() < tol,
+                        "locals c={c} n={ni} m={m}: ({},{}) vs ({},{})",
+                        a.re,
+                        a.im,
+                        b.re,
+                        b.im
+                    );
+                }
+            }
+        }
+        let _ = dh;
+        for k in 0..n {
+            for (a, b) in [
+                (bs.ax[k], bp.ax[k]),
+                (bs.ay[k], bp.ay[k]),
+                (bs.az[k], bp.az[k]),
+                (bs.pot[k], bp.pot[k]),
+            ] {
+                assert!(
+                    (a - b).abs() < 1e-9 * (1.0 + a.abs() + b.abs()),
+                    "particle {k}: {a} vs {b}"
+                );
+            }
+        }
     }
 
     #[test]

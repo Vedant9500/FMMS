@@ -67,6 +67,9 @@ impl Fmm {
     }
 
     fn run_impl(&self, parts: &[Particle], nthreads: usize) -> Result {
+        if nthreads > 1 && self.p < crate::rotation::ROT_P && crate::m2l8::avx512_available() {
+            return self.run_fast(parts, nthreads);
+        }
         let p = self.p;
         let d = dim(p);
         let ncells = self.tree.cells.len();
@@ -134,6 +137,50 @@ impl Fmm {
         } else {
             crate::translate::l2p_scatter(&self.tree, &bodies, &locals, p, &mut pot, &mut accel);
         }
+        Result {
+            accel,
+            pot,
+            n_cells: ncells,
+        }
+    }
+
+    /// Half-size harmonics + directed dst-CSR replay (p &lt; ROT_P only).
+    fn run_fast(&self, parts: &[Particle], nthreads: usize) -> Result {
+        use crate::harmonic::HalfExp;
+        let p = self.p;
+        let ncells = self.tree.cells.len();
+        let n = parts.len();
+        let mut bodies = Bodies::from_parts(parts, &self.tree.order);
+        let mut moments = HalfExp::zeros(ncells, p);
+        crate::moments::compute_moments_half_par(&bodies, &self.tree, p, &mut moments, nthreads);
+        let pows = crate::moments::multipole_power_half(&moments, ncells, p);
+        let binom = crate::moments::binomials(p);
+        let (_, fmin) = crate::mac::f_prepass_par(&bodies, &self.tree, nthreads);
+        let mut locals = HalfExp::zeros(ncells, p);
+        crate::walk::dual_walk_par_half(
+            &mut bodies,
+            &self.tree,
+            p,
+            self.eps,
+            &pows,
+            &binom,
+            &fmin,
+            &moments,
+            &mut locals,
+            nthreads,
+        );
+        crate::translate::l2l_down_half_par(
+            &self.tree,
+            &mut locals.re,
+            &mut locals.im,
+            p,
+            nthreads,
+        );
+        let mut pot = vec![0.0; n];
+        let mut accel = vec![[0.0; 3]; n];
+        crate::translate::l2p_scatter_half_par(
+            &self.tree, &bodies, &locals.re, &locals.im, p, &mut pot, &mut accel, nthreads,
+        );
         Result {
             accel,
             pot,

@@ -167,6 +167,162 @@ pub fn multipole_power(moments: &[C], ncells: usize, p: usize) -> Vec<f64> {
     pp
 }
 
+/// Half-size P2M for one leaf cell (`m ≥ 0` coefficients only).
+fn p2m_cell_half(
+    bodies: &crate::bodies::Bodies,
+    tree: &Octree,
+    c: usize,
+    p: usize,
+    re: &mut [f64],
+    im: &mut [f64],
+    u: &mut [C],
+) {
+    let dh = crate::harmonic::dim_half(p);
+    let cell = tree.cells[c];
+    let off = c * dh;
+    let z = cell.cen;
+    for k in cell.first..cell.first + cell.count {
+        crate::harmonic::upsilon_table_into(
+            [bodies.x[k] - z[0], bodies.y[k] - z[1], bodies.z[k] - z[2]],
+            p,
+            u,
+        );
+        let mass = bodies.m[k];
+        let mut h = 0usize;
+        for n in 0..=p {
+            for mi in 0..=n {
+                let v = u[idx(n, mi as i32)];
+                re[off + h] += v.re * mass;
+                im[off + h] += v.im * mass;
+                h += 1;
+            }
+        }
+        debug_assert_eq!(h, dh);
+    }
+}
+
+/// Half-size M2M for one internal cell from its children.
+fn m2m_cell_half(tree: &Octree, c: usize, p: usize, re: &mut [f64], im: &mut [f64], u: &mut [C]) {
+    use crate::harmonic::{hget, hidx};
+    let dh = crate::harmonic::dim_half(p);
+    let cell = tree.cells[c];
+    let off = c * dh;
+    let z = cell.cen;
+    for &ch in &cell.children {
+        if ch < 0 {
+            continue;
+        }
+        let child = tree.cells[ch as usize];
+        let d = [
+            child.cen[0] - z[0],
+            child.cen[1] - z[1],
+            child.cen[2] - z[2],
+        ];
+        crate::harmonic::upsilon_table_into(d, p, u);
+        let coff = ch as usize * dh;
+        for n in 0..=p {
+            for m in 0..=n {
+                let mut s = C::ZERO;
+                for k in 0..=n {
+                    let nk = n - k;
+                    let lo = (-(k as i32)).max(m as i32 - nk as i32);
+                    let hi = (k as i32).min(m as i32 + nk as i32);
+                    for l in lo..=hi {
+                        let mv = hget(re, im, coff, nk, m as i32 - l);
+                        s = s.add(u[idx(k, l)].mul(mv));
+                    }
+                }
+                let i = off + hidx(n, m);
+                re[i] += s.re;
+                im[i] += s.im;
+            }
+        }
+    }
+}
+
+/// Compute half-size multipoles for every cell (`m ≥ 0` only).
+pub fn compute_moments_half(
+    bodies: &crate::bodies::Bodies,
+    tree: &Octree,
+    p: usize,
+    exp: &mut crate::harmonic::HalfExp,
+) {
+    let dim = crate::harmonic::dim(p);
+    let dh = crate::harmonic::dim_half(p);
+    let ncells = tree.cells.len();
+    assert_eq!(exp.re.len(), ncells * dh);
+    assert_eq!(exp.im.len(), ncells * dh);
+    let mut u = vec![C::ZERO; dim];
+    for c in (0..ncells).rev() {
+        if tree.is_leaf(c) {
+            p2m_cell_half(bodies, tree, c, p, &mut exp.re, &mut exp.im, &mut u);
+        } else {
+            m2m_cell_half(tree, c, p, &mut exp.re, &mut exp.im, &mut u);
+        }
+    }
+}
+
+/// Level-sweep parallel `compute_moments_half`; same order as the serial pass.
+pub fn compute_moments_half_par(
+    bodies: &crate::bodies::Bodies,
+    tree: &Octree,
+    p: usize,
+    exp: &mut crate::harmonic::HalfExp,
+    nthreads: usize,
+) {
+    let dim = crate::harmonic::dim(p);
+    let dh = crate::harmonic::dim_half(p);
+    let total = exp.re.len();
+    assert_eq!(total, tree.cells.len() * dh);
+    let (off, idx) = tree.levels_csr();
+    for l in (0..off.len() - 1).rev() {
+        let cells = &idx[off[l]..off[l + 1]];
+        let chunk = cells.len().div_ceil(nthreads.max(1) * 4).max(1);
+        let re = crate::SendPtr(exp.re.as_mut_ptr());
+        let im = crate::SendPtr(exp.im.as_mut_ptr());
+        std::thread::scope(|s| {
+            for piece in cells.chunks(chunk.max(1)) {
+                let re = crate::SendPtr(re.ptr());
+                let im = crate::SendPtr(im.ptr());
+                let mut u = vec![C::ZERO; dim];
+                s.spawn(move || {
+                    let re = unsafe { std::slice::from_raw_parts_mut(re.ptr(), total) };
+                    let im = unsafe { std::slice::from_raw_parts_mut(im.ptr(), total) };
+                    for &c in piece {
+                        if tree.is_leaf(c) {
+                            p2m_cell_half(bodies, tree, c, p, re, im, &mut u);
+                        } else {
+                            m2m_cell_half(tree, c, p, re, im, &mut u);
+                        }
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// Half-size multipole power; m > 0 occurs in ± pairs with equal |M|.
+pub fn multipole_power_half(exp: &crate::harmonic::HalfExp, ncells: usize, p: usize) -> Vec<f64> {
+    let dh = crate::harmonic::dim_half(p);
+    let fact = factorials(p);
+    let mut pp = vec![0.0; ncells * (p + 1)];
+    for c in 0..ncells {
+        let off = c * dh;
+        for n in 0..=p {
+            let mut s = 0.0;
+            let mut i = off + crate::harmonic::hidx(n, 0);
+            for m in 0..=n {
+                let w = fact[n - m] * fact[n + m];
+                let mag2 = exp.re[i] * exp.re[i] + exp.im[i] * exp.im[i];
+                s += if m == 0 { w * mag2 } else { 2.0 * w * mag2 };
+                i += 1;
+            }
+            pp[c * (p + 1) + n] = s.sqrt();
+        }
+    }
+    pp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,5 +376,45 @@ mod tests {
         assert_eq!(&f[..6], &[1.0, 1.0, 2.0, 6.0, 24.0, 120.0]);
         let b = binomials(4);
         assert_eq!(b, vec![1.0, 4.0, 6.0, 4.0, 1.0]);
+    }
+
+    #[test]
+    fn half_moments_match_full() {
+        use crate::harmonic::{dim_half, hidx, HalfExp};
+        let parts = plummer(4096, [0.0; 3], 31);
+        let tree = Octree::build(&parts, 24);
+        let bodies = crate::bodies::Bodies::from_parts(&parts, &tree.order);
+        let p = 8;
+        let ncells = tree.cells.len();
+        let d = crate::harmonic::dim(p);
+        let mut full = vec![C::ZERO; ncells * d];
+        compute_moments(&bodies, &tree, p, &mut full);
+        let mut half = HalfExp::zeros(ncells, p);
+        compute_moments_half(&bodies, &tree, p, &mut half);
+        for c in 0..ncells {
+            for n in 0..=p {
+                for m in 0..=n {
+                    let a = full[c * d + idx(n, m as i32)];
+                    let b = half.get(c, n, m as i32, p);
+                    let tol = 1e-12 * (1.0 + a.re.abs() + b.re.abs());
+                    assert!((a.re - b.re).abs() <= tol, "re c={c} n={n} m={m}");
+                    let tol = 1e-12 * (1.0 + a.im.abs() + b.im.abs());
+                    assert!((a.im - b.im).abs() <= tol, "im c={c} n={n} m={m}");
+                }
+            }
+        }
+        let mut par = HalfExp::zeros(ncells, p);
+        compute_moments_half_par(&bodies, &tree, p, &mut par, 8);
+        assert_eq!(half.re, par.re);
+        assert_eq!(half.im, par.im);
+        let pf = multipole_power(&full, ncells, p);
+        let ph = multipole_power_half(&half, ncells, p);
+        for i in 0..pf.len() {
+            assert!(
+                (pf[i] - ph[i]).abs() <= 1e-12 * (1.0 + pf[i].abs()),
+                "pows[{i}]"
+            );
+        }
+        let _ = (dim_half(p), hidx(0, 0));
     }
 }

@@ -1,5 +1,25 @@
 # TODO — remaining Phase-1 gates + session log
 
+## Session log — 2026-12-02: memory_fix Stage 4 (half-size harmonics + dst-CSR + 8-source AVX-512 M2L)
+
+Threaded runs with `p < ROT_P` now use a new fast path: cell-major SoA
+harmonics storing only `m >= 0` (`HalfExp`), a two-pass lock-free directed
+`dst`-CSR built from per-worker pair lists, and an 8-source AVX-512 one-sided
+M2L kernel (`m2l8.rs`) whose sources/Θ are expanded to full indices in L1 so
+the inner loop is branchless. Replay writes directly into disjoint shared
+`locals` rows; the per-thread `tls` buffers and the reduce are gone. Serial
+and `p >= ROT_P` paths keep the original full-size mutual kernel (m2l_mutual
+stays intact as the reference), and cross-crate GPU APIs are unchanged.
+
+N=1e6 p=8 eps=1e-5 n_leaf=128: walk 1.78s -> 0.83-0.99s, replay 1.25s ->
+0.27-0.44s, total 2.00s -> 1.03-1.14s (8T 1.14, 16T 1.03). Peak RSS at
+16T 1.34GB (was ~3.6GB tls / OOM). n_leaf sweep 96/120/128/144 ~equal;
+default raised to 128. Accuracy unchanged at printed precision: threaded
+N=10k rms_s 1.52e-5 and momentum 3.2e-17 match serial; N=100k/300-step
+energy gate drift 1.009e-4, slope 4.44e-7/step, momentum 8.8e-15; exit gate
+1.156e-5. 46 unit + integration tests green, including AVX-vs-scalar M2L
+tails at p=2..19 and serial-vs-half-parallel walk parity.
+
 ## Session log — 2026-12-02: memory_fix Stage 3 (shared leaf-sphere f_prepass)
 
 `f_prepass` now walks once per leaf using the leaf bounding sphere, flushes

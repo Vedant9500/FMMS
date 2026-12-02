@@ -85,6 +85,91 @@ pub const fn idx(n: usize, m: i32) -> usize {
     ((n * (n + 1)) as i64 + m as i64) as usize
 }
 
+/// Independent coefficients with m ≥ 0: (p+1)(p+2)/2.
+#[inline]
+pub const fn dim_half(p: usize) -> usize {
+    (p + 1) * (p + 2) / 2
+}
+
+/// Flat index for (n, m), 0 ≤ m ≤ n.
+#[inline]
+pub const fn hidx(n: usize, m: usize) -> usize {
+    n * (n + 1) / 2 + m
+}
+
+/// Parity sign of the negative-m fold: (-1)^m.
+#[inline]
+pub const fn hsign(m: usize) -> f64 {
+    if m % 2 == 0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// Read (n, m) from a half-expansion block at `off`, reconstructing
+/// `X_n^{-k} = (-1)^k conj(X_n^k)`.
+#[inline]
+pub fn hget(re: &[f64], im: &[f64], off: usize, n: usize, m: i32) -> C {
+    let am = m.unsigned_abs() as usize;
+    let i = off + hidx(n, am);
+    if m < 0 {
+        let s = hsign(am);
+        C::new(s * re[i], -s * im[i])
+    } else {
+        C::new(re[i], im[i])
+    }
+}
+
+/// Accumulate `v` at (n, m) of a half-expansion block at `off`, folding the
+/// negative-m parity into the stored `m ≥ 0` coefficient.
+#[inline]
+pub fn hadd(re: &mut [f64], im: &mut [f64], off: usize, n: usize, m: i32, v: C) {
+    let am = m.unsigned_abs() as usize;
+    let i = off + hidx(n, am);
+    if m < 0 {
+        let s = hsign(am);
+        re[i] += s * v.re;
+        im[i] -= s * v.im;
+    } else {
+        re[i] += v.re;
+        im[i] += v.im;
+    }
+}
+
+/// Cell-major SoA expansion storing only m ≥ 0 coefficients.
+#[derive(Clone, Debug, Default)]
+pub struct HalfExp {
+    pub re: Vec<f64>,
+    pub im: Vec<f64>,
+}
+
+impl HalfExp {
+    pub fn zeros(ncells: usize, p: usize) -> Self {
+        let n = ncells * dim_half(p);
+        HalfExp {
+            re: vec![0.0; n],
+            im: vec![0.0; n],
+        }
+    }
+
+    #[inline]
+    pub fn cell_off(&self, c: usize, p: usize) -> usize {
+        c * dim_half(p)
+    }
+
+    #[inline]
+    pub fn get(&self, c: usize, n: usize, m: i32, p: usize) -> C {
+        hget(&self.re, &self.im, self.cell_off(c, p), n, m)
+    }
+
+    #[inline]
+    pub fn add(&mut self, c: usize, n: usize, m: i32, v: C, p: usize) {
+        let off = self.cell_off(c, p);
+        hadd(&mut self.re, &mut self.im, off, n, m, v);
+    }
+}
+
 /// Evaluate Θ_n^m(r), all 0 ≤ n ≤ p, into a table of size dim(p).
 ///
 /// Θ_0^0 = 1/|r|; Θ is singular at r = 0. Caller must ensure |r| > 0.
@@ -330,5 +415,30 @@ mod tests {
         assert_eq!(idx(2, 2), 8);
         assert_eq!(idx(3, -3), 9);
         assert_eq!(idx(3, 3), 15);
+    }
+
+    #[test]
+    fn half_layout_roundtrip() {
+        for p in 0..=12 {
+            assert_eq!(dim_half(p), (dim(p) + p + 1) / 2);
+            let t = theta_table([0.3, -0.7, 1.1], p);
+            let mut re = vec![0.0; dim_half(p)];
+            let mut im = vec![0.0; dim_half(p)];
+            for n in 0..=p {
+                for m in 0..=n as i32 {
+                    hadd(&mut re, &mut im, 0, n, m, t[idx(n, m)]);
+                }
+            }
+            for n in 0..=p {
+                for m in -(n as i32)..=n as i32 {
+                    let a = t[idx(n, m)];
+                    let b = hget(&re, &im, 0, n, m);
+                    assert!(
+                        (a.re - b.re).abs() < 1e-15 && (a.im - b.im).abs() < 1e-15,
+                        "p={p} n={n} m={m}: {a:?} vs {b:?}"
+                    );
+                }
+            }
+        }
     }
 }

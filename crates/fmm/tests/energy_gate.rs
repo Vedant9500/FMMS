@@ -140,7 +140,7 @@ fn integrate(
     verbose: bool,
 ) -> EnergyStats {
     let parts = plummer(n, [0.0; 3], 42);
-    let n_leaf = env_u64("FMM_ENERGY_NLEAF", 96);
+    let n_leaf = env_u64("FMM_ENERGY_NLEAF", 128);
     let mut fmm = Fmm::new(&parts, p, eps, n_leaf);
     let res0 = fmm.run_threaded(&parts, threads);
     let s0 = warm_start(&parts, &res0.pot);
@@ -261,7 +261,7 @@ fn energy_conservation_gate() {
     let threads = env_u64("FMM_ENERGY_THREADS", 8);
     println!(
         "energy gate: N={n} steps={steps} dt={dt} p=8 eps={eps} threads={threads} n_leaf={}",
-        env_u64("FMM_ENERGY_NLEAF", 96)
+        env_u64("FMM_ENERGY_NLEAF", 128)
     );
     let t0 = std::time::Instant::now();
     let st = integrate(n, steps, dt, 8, eps, threads, true);

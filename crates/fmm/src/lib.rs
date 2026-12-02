@@ -14,6 +14,7 @@ pub mod bodies;
 pub mod direct;
 pub mod fmm;
 pub mod harmonic;
+pub mod m2l8;
 pub mod mac;
 pub mod models;
 pub mod moments;

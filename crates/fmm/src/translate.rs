@@ -217,6 +217,94 @@ pub fn l2l_down(tree: &Octree, locals: &mut [C], p: usize) {
     }
 }
 
+/// Half-size `l2l_into`: adds the parent expansion (all m, synthesized from
+/// the m ≥ 0 store) to the child's m ≥ 0 coefficients.
+pub fn l2l_half_into(
+    tree: &Octree,
+    parent: usize,
+    child: usize,
+    re: &mut [f64],
+    im: &mut [f64],
+    p: usize,
+    u: &mut [C],
+) {
+    use crate::harmonic::{hget, hidx};
+    let dh = crate::harmonic::dim_half(p);
+    let cp = tree.cells[parent];
+    let cc = tree.cells[child];
+    let r = [
+        cp.cen[0] - cc.cen[0],
+        cp.cen[1] - cc.cen[1],
+        cp.cen[2] - cc.cen[2],
+    ];
+    upsilon_table_into(r, p, u);
+    let offp = parent * dh;
+    let offc = child * dh;
+    for n in 0..=p {
+        for m in 0..=n {
+            let mut s = C::ZERO;
+            for k in 0..=(p - n) {
+                for l in -(k as i32)..=k as i32 {
+                    let fv = hget(re, im, offp, n + k, m as i32 + l);
+                    s = s.add(u[idx(k, l)].conj().mul(fv));
+                }
+            }
+            let i = offc + hidx(n, m);
+            re[i] += s.re;
+            im[i] += s.im;
+        }
+    }
+}
+
+/// Half-size `l2l_down`.
+pub fn l2l_down_half(tree: &Octree, re: &mut [f64], im: &mut [f64], p: usize) {
+    let dim = dim(p);
+    let mut u = vec![C::ZERO; dim];
+    for c in 0..tree.cells.len() {
+        let cell = tree.cells[c];
+        for &ch in &cell.children {
+            if ch >= 0 {
+                l2l_half_into(tree, c, ch as usize, re, im, p, &mut u);
+            }
+        }
+    }
+}
+
+/// Level-sweep parallel half-size `l2l_down`.
+pub fn l2l_down_half_par(tree: &Octree, re: &mut [f64], im: &mut [f64], p: usize, nthreads: usize) {
+    let dim = dim(p);
+    let (off, idx) = tree.levels_csr();
+    let total = re.len();
+    for l in 0..off.len() - 1 {
+        let cells = &idx[off[l]..off[l + 1]];
+        let chunk = cells.len().div_ceil(nthreads.max(1) * 4).max(1);
+        let rp = crate::SendPtr(re.as_mut_ptr());
+        let ip = crate::SendPtr(im.as_mut_ptr());
+        std::thread::scope(|s| {
+            for piece in cells.chunks(chunk.max(1)) {
+                let rp = crate::SendPtr(rp.ptr());
+                let ip = crate::SendPtr(ip.ptr());
+                let mut u = vec![C::ZERO; dim];
+                s.spawn(move || {
+                    let re = unsafe { std::slice::from_raw_parts_mut(rp.ptr(), total) };
+                    let im = unsafe { std::slice::from_raw_parts_mut(ip.ptr(), total) };
+                    for &c in piece {
+                        if tree.is_leaf(c) {
+                            continue;
+                        }
+                        let cell = tree.cells[c];
+                        for &ch in &cell.children {
+                            if ch >= 0 {
+                                l2l_half_into(tree, c, ch as usize, re, im, p, &mut u);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+}
+
 /// Level-sweep parallel `l2l_down` (ascending level; parents at level l read
 /// locals finalized at level l-1, children writes disjoint). Bit-identical to
 /// the serial sweep.
@@ -345,6 +433,211 @@ pub fn l2p_scatter(
     }
 }
 
+/// Half-size `l2p_into`; reads the m ≥ 0 store through the conjugate fold.
+pub fn l2p_half_into(
+    tree: &Octree,
+    cell: usize,
+    pos: [f64; 3],
+    re: &[f64],
+    im: &[f64],
+    p: usize,
+    pot: &mut f64,
+    accel: &mut [f64; 3],
+    u: &mut [C],
+) {
+    use crate::harmonic::{dim_half, hget};
+    let c = tree.cells[cell];
+    let r = [c.cen[0] - pos[0], c.cen[1] - pos[1], c.cen[2] - pos[2]];
+    upsilon_table_into(r, p, u);
+    let off = cell * dim_half(p);
+    let mut psi00 = C::ZERO;
+    for k in 0..=p {
+        for l in -(k as i32)..=k as i32 {
+            let fv = hget(re, im, off, k, l);
+            psi00 = psi00.add(u[idx(k, l)].conj().mul(fv));
+        }
+    }
+    let mut psi11 = C::ZERO;
+    let mut psi10 = C::ZERO;
+    if p >= 1 {
+        for k in 0..=(p - 1) {
+            for l in -(k as i32)..=k as i32 {
+                let uc = u[idx(k, l)].conj();
+                let f1 = hget(re, im, off, 1 + k, 1 + l);
+                let f0 = hget(re, im, off, 1 + k, l);
+                psi11 = psi11.add(uc.mul(f1));
+                psi10 = psi10.add(uc.mul(f0));
+            }
+        }
+    }
+    *pot += psi00.re;
+    accel[0] -= psi11.re;
+    accel[1] -= psi11.im;
+    accel[2] -= psi10.re;
+}
+
+/// Half-size L2P over all leaf particles + scatter to particle-id order.
+pub fn l2p_scatter_half(
+    tree: &Octree,
+    bodies: &crate::bodies::Bodies,
+    re: &[f64],
+    im: &[f64],
+    p: usize,
+    pot: &mut [f64],
+    accel: &mut [[f64; 3]],
+) {
+    let mut u = vec![C::ZERO; dim(p)];
+    for c in 0..tree.cells.len() {
+        if tree.is_leaf(c) {
+            let cell = tree.cells[c];
+            for k in cell.first..cell.first + cell.count {
+                let id = tree.order[k] as usize;
+                let mut p0 = 0.0;
+                let mut a = [0.0; 3];
+                l2p_half_into(
+                    tree,
+                    c,
+                    [bodies.x[k], bodies.y[k], bodies.z[k]],
+                    re,
+                    im,
+                    p,
+                    &mut p0,
+                    &mut a,
+                    &mut u,
+                );
+                pot[id] += bodies.pot[k] + p0;
+                accel[id][0] += bodies.ax[k] + a[0];
+                accel[id][1] += bodies.ay[k] + a[1];
+                accel[id][2] += bodies.az[k] + a[2];
+            }
+        }
+    }
+}
+
+/// Parallel half-size `l2p_scatter` over disjoint cell ranges.
+pub fn l2p_scatter_half_par(
+    tree: &Octree,
+    bodies: &crate::bodies::Bodies,
+    re: &[f64],
+    im: &[f64],
+    p: usize,
+    pot: &mut [f64],
+    accel: &mut [[f64; 3]],
+    nthreads: usize,
+) {
+    let ncells = tree.cells.len();
+    let chunk = ncells.div_ceil(nthreads.max(1));
+    let pot_ptr = crate::SendPtr(pot.as_mut_ptr());
+    let accel_ptr = crate::SendPtr(accel.as_mut_ptr());
+    std::thread::scope(|s| {
+        for t in 0..nthreads {
+            let lo = t * chunk;
+            let hi = ((t + 1) * chunk).min(ncells);
+            if hi <= lo {
+                continue;
+            }
+            let pot_ptr = crate::SendPtr(pot_ptr.ptr());
+            let accel_ptr = crate::SendPtr(accel_ptr.ptr());
+            let mut u = vec![C::ZERO; dim(p)];
+            s.spawn(move || {
+                for c in lo..hi {
+                    if !tree.is_leaf(c) {
+                        continue;
+                    }
+                    let cell = tree.cells[c];
+                    for k in cell.first..cell.first + cell.count {
+                        let id = tree.order[k] as usize;
+                        let mut p0 = 0.0;
+                        let mut a = [0.0; 3];
+                        l2p_half_into(
+                            tree,
+                            c,
+                            [bodies.x[k], bodies.y[k], bodies.z[k]],
+                            re,
+                            im,
+                            p,
+                            &mut p0,
+                            &mut a,
+                            &mut u,
+                        );
+                        unsafe {
+                            *pot_ptr.ptr().add(id) += bodies.pot[k] + p0;
+                            let ac = accel_ptr.ptr().add(id);
+                            (*ac)[0] += bodies.ax[k] + a[0];
+                            (*ac)[1] += bodies.ay[k] + a[1];
+                            (*ac)[2] += bodies.az[k] + a[2];
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// One-sided half-size M2L, scalar reference and AVX tail path.
+pub fn m2l_one_half_scratch(
+    tree: &Octree,
+    a: usize,
+    b: usize,
+    mre: &[f64],
+    mim: &[f64],
+    lre: &mut [f64],
+    lim: &mut [f64],
+    p: usize,
+    th: &mut [C],
+) {
+    m2l_one_half_scratch_at(
+        tree,
+        a,
+        b,
+        mre,
+        mim,
+        lre,
+        lim,
+        b * crate::harmonic::dim_half(p),
+        p,
+        th,
+    );
+}
+
+/// `m2l_one_half_scratch` writing the sink at `loff` (used by row buffers).
+pub fn m2l_one_half_scratch_at(
+    tree: &Octree,
+    a: usize,
+    b: usize,
+    mre: &[f64],
+    mim: &[f64],
+    lre: &mut [f64],
+    lim: &mut [f64],
+    loff: usize,
+    p: usize,
+    th: &mut [C],
+) {
+    use crate::harmonic::{dim_half, hadd, hget};
+    let dh = dim_half(p);
+    let ca = tree.cells[a];
+    let cb = tree.cells[b];
+    let r = [
+        cb.cen[0] - ca.cen[0],
+        cb.cen[1] - ca.cen[1],
+        cb.cen[2] - ca.cen[2],
+    ];
+    theta_table_into(r, p, th);
+    let offa = a * dh;
+    for n in 0..=p {
+        for m in 0..=n {
+            let mut fb = C::ZERO;
+            for k in 0..=(p - n) {
+                for l in -(k as i32)..=k as i32 {
+                    let mv = hget(mre, mim, offa, k, l);
+                    fb = fb.add(mv.conj().mul(th[idx(n + k, m as i32 + l)]));
+                }
+            }
+            hadd(lre, lim, loff, n, m as i32, fb);
+        }
+    }
+}
+
 /// Parallel `l2p_scatter` over disjoint cell ranges. Each particle id lives
 /// in exactly one leaf and each leaf in exactly one chunk, so the id-order
 /// writes never collide across threads (raw pointers only carry that
@@ -444,5 +737,117 @@ mod tests {
         l2p_scatter_par(&tree, &bw, &l1, p, &mut pot2, &mut acc2, 8);
         assert_eq!(pot1, pot2);
         assert_eq!(acc1, acc2);
+    }
+
+    #[test]
+    fn half_m2l_one_matches_full() {
+        use crate::harmonic::{dim_half, HalfExp};
+        let parts = plummer(1024, [0.0; 3], 23);
+        let p = 8;
+        let tree = crate::tree::Octree::build(&parts, 32);
+        let bodies = Bodies::from_parts(&parts, &tree.order);
+        let ncells = tree.cells.len();
+        let d = dim(p);
+        let mut full = vec![C::ZERO; ncells * d];
+        crate::moments::compute_moments(&bodies, &tree, p, &mut full);
+        let mut half = HalfExp::zeros(ncells, p);
+        crate::moments::compute_moments_half(&bodies, &tree, p, &mut half);
+
+        let b = (1..ncells)
+            .find(|&c| tree.is_leaf(c) && tree.cells[c].count > 0 && c != 0)
+            .unwrap();
+        let mut lf = vec![C::ZERO; ncells * d];
+        m2l_one_sided(&tree, 0, b, &full, &mut lf, p);
+        let mut lh = HalfExp::zeros(ncells, p);
+        let mut th = vec![C::ZERO; d];
+        m2l_one_half_scratch(
+            &tree, 0, b, &half.re, &half.im, &mut lh.re, &mut lh.im, p, &mut th,
+        );
+        for n in 0..=p {
+            for m in 0..=n {
+                let a = lf[b * d + idx(n, m as i32)];
+                let v = lh.get(b, n, m as i32, p);
+                let tol = 1e-11 * (1.0 + a.re.abs() + a.im.abs());
+                assert!(
+                    (a.re - v.re).abs() < tol && (a.im - v.im).abs() < tol,
+                    "n={n} m={m}"
+                );
+            }
+        }
+        let _ = dim_half(p);
+    }
+
+    #[test]
+    fn half_l2l_l2p_match_full() {
+        use crate::harmonic::{dim_half, HalfExp};
+        let parts = plummer(2048, [0.0; 3], 17);
+        let p = 8;
+        let eps = 1e-5;
+        let tree = crate::tree::Octree::build(&parts, 32);
+        let ncells = tree.cells.len();
+        let d = dim(p);
+        let n = parts.len();
+        let bodies = Bodies::from_parts(&parts, &tree.order);
+        let mut moments = vec![C::ZERO; ncells * d];
+        crate::moments::compute_moments(&bodies, &tree, p, &mut moments);
+        let pows = crate::moments::multipole_power(&moments, ncells, p);
+        let binom = crate::moments::binomials(p);
+        let (_, fmin) = crate::mac::f_prepass(&bodies, &tree);
+        let mut bw = bodies.clone();
+        let mut locals = vec![C::ZERO; ncells * d];
+        crate::walk::dual_walk(
+            &mut bw,
+            &tree,
+            p,
+            eps,
+            &pows,
+            &binom,
+            &fmin,
+            &moments,
+            &mut locals,
+            None,
+        );
+
+        let dh = dim_half(p);
+        let mut hre = vec![0.0; ncells * dh];
+        let mut him = vec![0.0; ncells * dh];
+        for c in 0..ncells {
+            for ni in 0..=p {
+                for m in 0..=ni {
+                    let v = locals[c * d + idx(ni, m as i32)];
+                    hre[c * dh + crate::harmonic::hidx(ni, m)] = v.re;
+                    him[c * dh + crate::harmonic::hidx(ni, m)] = v.im;
+                }
+            }
+        }
+
+        let mut lf = locals.clone();
+        l2l_down(&tree, &mut lf, p);
+        let mut lh = HalfExp { re: hre, im: him };
+        l2l_down_half(&tree, &mut lh.re, &mut lh.im, p);
+        for c in 0..ncells {
+            for ni in 0..=p {
+                for m in 0..=ni {
+                    let a = lf[c * d + idx(ni, m as i32)];
+                    let v = lh.get(c, ni, m as i32, p);
+                    let tol = 1e-10 * (1.0 + a.re.abs() + a.im.abs());
+                    assert!((a.re - v.re).abs() < tol, "l2l re c={c} n={ni} m={m}");
+                    assert!((a.im - v.im).abs() < tol, "l2l im c={c} n={ni} m={m}");
+                }
+            }
+        }
+
+        let (mut p1, mut a1) = (vec![0.0; n], vec![[0.0; 3]; n]);
+        let (mut p2, mut a2) = (vec![0.0; n], vec![[0.0; 3]; n]);
+        l2p_scatter(&tree, &bw, &lf, p, &mut p1, &mut a1);
+        l2p_scatter_half(&tree, &bw, &lh.re, &lh.im, p, &mut p2, &mut a2);
+        for i in 0..n {
+            let tp = 1e-10 * (1.0 + p1[i].abs() + p2[i].abs());
+            assert!((p1[i] - p2[i]).abs() < tp, "pot[{i}]");
+            for dd in 0..3 {
+                let ta = 1e-10 * (1.0 + a1[i][dd].abs() + a2[i][dd].abs());
+                assert!((a1[i][dd] - a2[i][dd]).abs() < ta, "acc[{i}][{dd}]");
+            }
+        }
     }
 }
