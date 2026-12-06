@@ -209,7 +209,7 @@ pub fn l2l_into(
 pub fn l2l_down(tree: &Octree, locals: &mut [C], p: usize) {
     for c in 0..tree.cells.len() {
         let cell = tree.cells[c];
-        for &ch in &cell.children {
+        for &ch in &cell.children() {
             if ch >= 0 {
                 l2l(tree, c, ch as usize, locals, p);
             }
@@ -262,7 +262,7 @@ pub fn l2l_down_half(tree: &Octree, re: &mut [f64], im: &mut [f64], p: usize) {
     let mut u = vec![C::ZERO; dim];
     for c in 0..tree.cells.len() {
         let cell = tree.cells[c];
-        for &ch in &cell.children {
+        for &ch in &cell.children() {
             if ch >= 0 {
                 l2l_half_into(tree, c, ch as usize, re, im, p, &mut u);
             }
@@ -273,27 +273,30 @@ pub fn l2l_down_half(tree: &Octree, re: &mut [f64], im: &mut [f64], p: usize) {
 /// Level-sweep parallel half-size `l2l_down`.
 pub fn l2l_down_half_par(tree: &Octree, re: &mut [f64], im: &mut [f64], p: usize, nthreads: usize) {
     let dim = dim(p);
-    let (off, idx) = tree.levels_csr();
+    let off = tree.level_bounds();
     let total = re.len();
     for l in 0..off.len() - 1 {
-        let cells = &idx[off[l]..off[l + 1]];
+        let lo = off[l];
+        let cells = &tree.cells[lo..off[l + 1]];
         let chunk = cells.len().div_ceil(nthreads.max(1) * 4).max(1);
         let rp = crate::SendPtr(re.as_mut_ptr());
         let ip = crate::SendPtr(im.as_mut_ptr());
         std::thread::scope(|s| {
-            for piece in cells.chunks(chunk.max(1)) {
+            for (pi, piece) in cells.chunks(chunk.max(1)).enumerate() {
+                let start = lo + pi * chunk.max(1);
                 let rp = crate::SendPtr(rp.ptr());
                 let ip = crate::SendPtr(ip.ptr());
                 let mut u = vec![C::ZERO; dim];
                 s.spawn(move || {
                     let re = unsafe { std::slice::from_raw_parts_mut(rp.ptr(), total) };
                     let im = unsafe { std::slice::from_raw_parts_mut(ip.ptr(), total) };
-                    for &c in piece {
+                    for (k, _) in piece.iter().enumerate() {
+                        let c = start + k;
                         if tree.is_leaf(c) {
                             continue;
                         }
                         let cell = tree.cells[c];
-                        for &ch in &cell.children {
+                        for &ch in &cell.children() {
                             if ch >= 0 {
                                 l2l_half_into(tree, c, ch as usize, re, im, p, &mut u);
                             }
@@ -309,25 +312,28 @@ pub fn l2l_down_half_par(tree: &Octree, re: &mut [f64], im: &mut [f64], p: usize
 /// locals finalized at level l-1, children writes disjoint). Bit-identical to
 /// the serial sweep.
 pub fn l2l_down_par(tree: &Octree, locals: &mut [C], p: usize, nthreads: usize) {
-    let (off, idx) = tree.levels_csr();
+    let off = tree.level_bounds();
     let total = locals.len();
     for l in 0..off.len() - 1 {
-        let cells = &idx[off[l]..off[l + 1]];
+        let lo = off[l];
+        let cells = &tree.cells[lo..off[l + 1]];
         let chunk = cells.len().div_ceil(nthreads.max(1) * 4).max(1);
         let base = crate::SendPtr(locals.as_mut_ptr());
         std::thread::scope(|s| {
-            for piece in cells.chunks(chunk.max(1)) {
+            for (pi, piece) in cells.chunks(chunk.max(1)).enumerate() {
+                let start = lo + pi * chunk.max(1);
                 let base = crate::SendPtr(base.ptr());
                 let mut u = vec![C::ZERO; dim(p)];
                 s.spawn(move || {
                     let locals: &mut [C] =
                         unsafe { std::slice::from_raw_parts_mut(base.ptr(), total) };
-                    for &c in piece {
+                    for (k, _) in piece.iter().enumerate() {
+                        let c = start + k;
                         if tree.is_leaf(c) {
                             continue;
                         }
                         let cell = tree.cells[c];
-                        for &ch in &cell.children {
+                        for &ch in &cell.children() {
                             if ch >= 0 {
                                 l2l_into(tree, c, ch as usize, locals, p, &mut u);
                             }

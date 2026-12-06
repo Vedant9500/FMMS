@@ -180,7 +180,7 @@ fn f_walk(bodies: &crate::bodies::BodyCoords, tree: &Octree, i: usize, stack: &m
             if d2 > cell.rho * cell.rho {
                 fi += cell.mass / d2;
             } else {
-                for &ch in &cell.children {
+                for &ch in &cell.children() {
                     if ch >= 0 {
                         stack.push(ch as usize);
                     }
@@ -338,7 +338,7 @@ unsafe fn walk_leaf_avx512(
             let q = tree.cells[c];
             add_near_avx512(bodies, first, f.len(), q.first, q.count, f);
         } else {
-            for &ch in &cell.children {
+            for &ch in &cell.children() {
                 if ch >= 0 {
                     stack.push(ch as usize);
                 }
@@ -428,7 +428,7 @@ fn fmin_of_into(f: &[f64], tree: &Octree, fmin: &mut Vec<f64>) {
             fmin[c] = m;
         } else {
             let mut m = f64::INFINITY;
-            for &ch in &cell.children {
+            for &ch in &cell.children() {
                 if ch >= 0 {
                     m = m.min(fmin[ch as usize]);
                 }

@@ -1576,16 +1576,16 @@ pub fn cell_tables(tree: &Octree, nslots: usize) -> CellTables {
     let mut leaf_ids = Vec::new();
     for (c, cell) in tree.cells.iter().enumerate() {
         for k in 0..8 {
-            if cell.children[k] >= 0 {
-                children[c * 8 + k] = cell.children[k] as u32;
+            if cell.child_at(k as u32) >= 0 {
+                children[c * 8 + k] = cell.child_at(k as u32) as u32;
             }
         }
         if tree.is_leaf(c) {
             leaf_ids.push(c as u32);
         }
     }
-    let (level_off, level_idx) = tree.levels_csr();
-    let level_cells: Vec<u32> = level_idx.iter().map(|&c| c as u32).collect();
+    let level_off = tree.level_bounds();
+    let level_cells: Vec<u32> = (0..ncells as u32).collect();
     let nlevels = level_off.len() - 1;
     let mut edge_par = Vec::with_capacity(ncells.saturating_sub(1));
     let mut edge_chd = Vec::with_capacity(ncells.saturating_sub(1));
@@ -1596,13 +1596,13 @@ pub fn cell_tables(tree: &Octree, nslots: usize) -> CellTables {
     for l in 0..nlevels {
         edge_off[l] = edge_par.len();
         int_off[l] = int_par.len();
-        for &c in &level_idx[level_off[l]..level_off[l + 1]] {
+        for c in level_off[l]..level_off[l + 1] {
             if tree.is_leaf(c) {
                 continue;
             }
             int_par.push(c as u32);
             for k in 0..8 {
-                let ch = tree.cells[c].children[k];
+                let ch = tree.cells[c].child_at(k as u32);
                 if ch >= 0 {
                     edge_map[c * 8 + k] = edge_par.len() as u32;
                     edge_par.push(c as u32);

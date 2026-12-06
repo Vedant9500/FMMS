@@ -125,12 +125,12 @@ fn process_pair(
         } else {
             // All pairs of daughters including (i,i).
             for i in 0..8 {
-                if ca.children[i] < 0 {
+                if ca.child_at(i as u32) < 0 {
                     continue;
                 }
                 for j in i..8 {
-                    if ca.children[j] >= 0 {
-                        pending.push((ca.children[i] as usize, ca.children[j] as usize));
+                    if ca.child_at(j as u32) >= 0 {
+                        pending.push((ca.child_at(i as u32) as usize, ca.child_at(j as u32) as usize));
                     }
                 }
             }
@@ -159,28 +159,28 @@ fn process_pair(
     } else if tree.is_leaf(a) {
         // Split the larger (non-leaf) cell b.
         for j in 0..8 {
-            if cb.children[j] >= 0 {
-                pending.push((a, cb.children[j] as usize));
+            if cb.child_at(j as u32) >= 0 {
+                pending.push((a, cb.child_at(j as u32) as usize));
             }
         }
     } else if tree.is_leaf(b) {
         for i in 0..8 {
-            if ca.children[i] >= 0 {
-                pending.push((ca.children[i] as usize, b));
+            if ca.child_at(i as u32) >= 0 {
+                pending.push((ca.child_at(i as u32) as usize, b));
             }
         }
     } else {
         // Split the larger cell (higher level = smaller; compare rho).
         if ca.rho >= cb.rho {
             for i in 0..8 {
-                if ca.children[i] >= 0 {
-                    pending.push((ca.children[i] as usize, b));
+                if ca.child_at(i as u32) >= 0 {
+                    pending.push((ca.child_at(i as u32) as usize, b));
                 }
             }
         } else {
             for j in 0..8 {
-                if cb.children[j] >= 0 {
-                    pending.push((a, cb.children[j] as usize));
+                if cb.child_at(j as u32) >= 0 {
+                    pending.push((a, cb.child_at(j as u32) as usize));
                 }
             }
         }
@@ -259,9 +259,10 @@ pub fn dual_walk(
 const BATCH: usize = 64;
 
 /// In-place partition of recorded pairs into contiguous buckets (American-
-/// flag MSD sort, one level) keyed by `key`. DFS cell ids make each bucket a
-/// subtree range, so replaying bucket-by-bucket keeps the keyed cell's
-/// moments/locals cache-resident. Returns bucket end offsets (length
+/// flag MSD sort, one level) keyed by `key`. Cell ids are level-order
+/// (BFS), so buckets group pairs by level proximity rather than subtree;
+/// correctness is order-independent, only the old mutual replay's cache
+/// locality assumption changed. Returns bucket end offsets (length
 /// `nbuckets + 1`).
 fn partition_pairs_by(
     pairs: &mut [(u32, u32)],

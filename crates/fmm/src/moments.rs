@@ -58,7 +58,7 @@ fn m2m_cell(tree: &Octree, c: usize, p: usize, moments: &mut [C], u: &mut [C]) {
     let cell = tree.cells[c];
     let off = c * dim;
     let z = cell.cen;
-    for &ch in &cell.children {
+    for &ch in &cell.children() {
         if ch < 0 {
             continue;
         }
@@ -120,19 +120,22 @@ pub fn compute_moments_par(
 ) {
     let dim = crate::harmonic::dim(p);
     let total = moments.len();
-    let (off, idx) = tree.levels_csr();
+    let off = tree.level_bounds();
     for l in (0..off.len() - 1).rev() {
-        let cells = &idx[off[l]..off[l + 1]];
+        let lo = off[l];
+        let cells = &tree.cells[lo..off[l + 1]];
         let chunk = cells.len().div_ceil(nthreads.max(1) * 4).max(1);
         let base = crate::SendPtr(moments.as_mut_ptr());
         std::thread::scope(|s| {
-            for piece in cells.chunks(chunk.max(1)) {
+            for (pi, piece) in cells.chunks(chunk.max(1)).enumerate() {
+                let start = lo + pi * chunk.max(1);
                 let base = crate::SendPtr(base.ptr());
                 let mut u = vec![C::ZERO; dim];
                 s.spawn(move || {
                     let moments: &mut [C] =
                         unsafe { std::slice::from_raw_parts_mut(base.ptr(), total) };
-                    for &c in piece {
+                    for (k, _) in piece.iter().enumerate() {
+                        let c = start + k;
                         if tree.is_leaf(c) {
                             p2m_cell(bodies, tree, c, p, moments, &mut u);
                         } else {
@@ -244,7 +247,7 @@ fn m2m_cell_half(tree: &Octree, c: usize, p: usize, re: &mut [f64], im: &mut [f6
     let cell = tree.cells[c];
     let off = c * dh;
     let z = cell.cen;
-    for &ch in &cell.children {
+    for &ch in &cell.children() {
         if ch < 0 {
             continue;
         }
@@ -310,21 +313,24 @@ pub fn compute_moments_half_par(
     let dh = crate::harmonic::dim_half(p);
     let total = exp.re.len();
     assert_eq!(total, tree.cells.len() * dh);
-    let (off, idx) = tree.levels_csr();
+    let off = tree.level_bounds();
     for l in (0..off.len() - 1).rev() {
-        let cells = &idx[off[l]..off[l + 1]];
+        let lo = off[l];
+        let cells = &tree.cells[lo..off[l + 1]];
         let chunk = cells.len().div_ceil(nthreads.max(1) * 4).max(1);
         let re = crate::SendPtr(exp.re.as_mut_ptr());
         let im = crate::SendPtr(exp.im.as_mut_ptr());
         std::thread::scope(|s| {
-            for piece in cells.chunks(chunk.max(1)) {
+            for (pi, piece) in cells.chunks(chunk.max(1)).enumerate() {
+                let start = lo + pi * chunk.max(1);
                 let re = crate::SendPtr(re.ptr());
                 let im = crate::SendPtr(im.ptr());
                 let mut u = vec![C::ZERO; dim];
                 s.spawn(move || {
                     let re = unsafe { std::slice::from_raw_parts_mut(re.ptr(), total) };
                     let im = unsafe { std::slice::from_raw_parts_mut(im.ptr(), total) };
-                    for &c in piece {
+                    for (k, _) in piece.iter().enumerate() {
+                        let c = start + k;
                         if tree.is_leaf(c) {
                             p2m_cell_half(bodies, tree, c, p, re, im, &mut u);
                         } else {

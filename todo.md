@@ -1,5 +1,29 @@
 # TODO — remaining Phase-1 gates + session log
 
+## Session log — 2026-12-06: memory_fix Stage 5 (BFS octree + packed 64 B cell, levels_csr deleted)
+
+Done in three validated increments: (1) level-order BFS construction
+(`build_bfs` replaces `build_rec`; same tree, renumbered cells; new
+`bfs_layout_invariants` test), (2) `Cell` packed to exactly 64 B
+(cache line): cen/rho/mass/first/count + first_child/child_mask/leaf/
+level(u8); children reconstructed via `children()`/`child_at()`
+(contiguity from BFS), (3) `levels_csr()` deleted -> `level_bounds()`
+offsets only; moments/l2l level sweeps and gpufmm `cell_tables` walk
+contiguous level slices (GPU `level_cells` is now the identity).
+Deviations from plan text: no separate cold array (first/count kept in
+the 64 B struct, footprint identical), fmin stays a separate vec (not
+packed into Cell), optional f32 `pows` not done.
+
+Measured honestly neutral at 1e6: CPU profile total 0.97-1.05 s vs
+1.04-1.06 pre-Stage-5 (record is P2P-bound, traversal minor); GPU
+gpuloop refresh spikes 374/393 ms vs 379/382 baseline via stash A/B
+(refresh dominated by moments/upload/grouping, not traversal); energy
+gate 1.12 s/step unchanged, drift/momentum identical. Value is
+structural: 33% smaller cell footprint, contiguous children/levels,
+no CSR index gather/allocation in level sweeps. All gates green:
+48 fmm lib + integration, exit rms 4.88e-5, 58 visual,
+gpu_matches_cpu max rel 6.6e-6, experiments crate compiles.
+
 ## Session log — 2026-12-06: quick-wins bundle (parallel CSR/power; prefetch + unroll-4 rejected by measurement)
 
 - `build_dst_csr`: histogram + scatter passes parallelized per worker

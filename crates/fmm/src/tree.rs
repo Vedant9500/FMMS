@@ -45,16 +45,55 @@ fn morton_key(x: f64, y: f64, z: f64, lo: &[f64; 3], inv_side: f64) -> u64 {
     key
 }
 
+/// Hot cell: exactly one 64 B cache line. Non-empty children are the
+/// contiguous segment `first_child .. first_child + child_count` in octant
+/// order (guaranteed by BFS construction); octant `o` is present iff bit
+/// `o` of `child_mask` is set. Use `children()`/`child_at()` rather than a
+/// stored child array.
 #[derive(Clone, Copy, Debug)]
+#[repr(C, align(64))]
 pub struct Cell {
+    pub cen: [f64; 3], // expansion centre (CoM or sphere centre), 24 B
+    pub rho: f64,      // max |x_a - cen| over cell contents
+    pub mass: f64,
     pub first: usize, // index into `order`
     pub count: usize,
-    pub children: [i32; 8], // -1 if absent
+    pub first_child: u32,
+    pub child_mask: u8,
     pub leaf: bool,
-    pub level: u32,
-    pub cen: [f64; 3], // expansion centre (CoM or sphere centre)
-    pub mass: f64,
-    pub rho: f64, // max |x_a - cen| over cell contents
+    pub level: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<Cell>() == 64);
+
+impl Cell {
+    /// Child cell ids by octant (-1 = absent), reconstructed from
+    /// `first_child`/`child_mask`.
+    pub fn children(&self) -> [i32; 8] {
+        let mut out = [-1i32; 8];
+        let mut cur = self.first_child;
+        for (k, o) in out.iter_mut().enumerate() {
+            if (self.child_mask >> k) & 1 == 1 {
+                *o = cur as i32;
+                cur += 1;
+            }
+        }
+        out
+    }
+
+    /// Child cell id for octant `oct` (-1 = absent).
+    pub fn child_at(&self, oct: u32) -> i32 {
+        if (self.child_mask >> oct) & 1 == 0 {
+            -1
+        } else {
+            let below = self.child_mask & ((1u8 << oct) - 1);
+            (self.first_child + below.count_ones()) as i32
+        }
+    }
+
+    pub fn child_count(&self) -> u32 {
+        self.child_mask.count_ones()
+    }
 }
 
 pub struct Octree {
@@ -134,11 +173,9 @@ impl Octree {
         }
 
         self.cells.clear();
-        build_rec(
+        build_bfs(
             &self.scratch_keys_sorted,
             &mut self.cells,
-            0,
-            0,
             parts.len(),
             self.n_leaf,
             BITS,
@@ -148,15 +185,15 @@ impl Octree {
     }
 
     /// Bottom-up pass computing mass, expansion centre, and ρ for every cell.
-    /// Cells are stored depth-first, parents before children.
+    /// Cells are stored level-order (BFS), parents before children.
     fn geometry(&mut self, parts: &[Particle]) {
         let n = self.cells.len();
         for i in (0..n).rev() {
             let cell = self.cells[i];
-            let is_leaf = cell.children.iter().all(|&x| x < 0);
+            let is_leaf = cell.leaf;
             let first = cell.first;
             let count = cell.count;
-            let children = cell.children;
+            let children = cell.children();
             let mut mass = 0.0;
             if is_leaf {
                 // Leaf: aggregate directly from particles.
@@ -230,27 +267,26 @@ impl Octree {
         self.cells[c].leaf
     }
 
-    /// Cell indices grouped by level (CSR: offsets into `idx`). Level-sweep
-    /// passes (moments bottom-up, L2L top-down) can then run level by level;
-    /// cells within a level are mutually independent.
-    pub fn levels_csr(&self) -> (Vec<usize>, Vec<usize>) {
-        let n = self.cells.len();
-        let maxl = self.cells.iter().map(|c| c.level).max().unwrap_or(0) as usize;
-        let mut off = vec![0usize; maxl + 2];
-        for c in &self.cells {
-            off[c.level as usize + 1] += 1;
+    /// Start offset of each level in `cells` (plus a final `cells.len()`
+    /// sentinel): level `l` occupies the contiguous slice
+    /// `cells[off[l]..off[l+1]]`. Level-sweep passes (moments bottom-up,
+    /// L2L top-down) run level by level over these slices; cells within a
+    /// level are mutually independent. Valid because construction is
+    /// level-order (BFS), so levels are nondecreasing in the array.
+    pub fn level_bounds(&self) -> Vec<usize> {
+        debug_assert!(
+            self.cells.windows(2).all(|w| w[0].level <= w[1].level),
+            "cells must be level-ordered (BFS) for level_bounds"
+        );
+        let mut off = vec![0usize];
+        for (i, cell) in self.cells.iter().enumerate() {
+            let l = cell.level as usize;
+            if l >= off.len() {
+                off.resize(l + 1, i);
+            }
         }
-        for i in 1..off.len() {
-            off[i] += off[i - 1];
-        }
-        let mut idx = vec![0usize; n];
-        let mut pos = off[..maxl + 1].to_vec();
-        for (i, c) in self.cells.iter().enumerate() {
-            let l = c.level as usize;
-            idx[pos[l]] = i;
-            pos[l] += 1;
-        }
-        (off, idx)
+        off.push(self.cells.len());
+        off
     }
 }
 
@@ -401,47 +437,65 @@ fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
     dist2(a, b).sqrt()
 }
 
-fn build_rec(
-    keys: &[u64],
-    cells: &mut Vec<Cell>,
-    level: u32,
-    start: usize,
-    end: usize,
-    n_leaf: usize,
-    max_level: u32,
-) -> usize {
-    let count = end - start;
-    let leaf = count <= n_leaf || level >= max_level;
-    cells.push(Cell {
-        first: start,
-        count,
-        children: [-1; 8],
-        leaf,
-        level,
-        cen: [0.0; 3],
-        mass: 0.0,
-        rho: 0.0,
-    });
-    let id = cells.len() - 1;
-    if leaf {
-        return id;
-    }
-    // Child octant = the 3 bits at position `shift`. Keys are sorted, so each
-    // octant occupies a contiguous range.
-    let shift = 3 * (max_level - (level + 1));
-    let mut lo = start;
-    for oct in 0..8u64 {
-        let mut hi = lo;
-        while hi < end && ((keys[hi] >> shift) & 0b111) == oct {
-            hi += 1;
+/// Level-order (BFS) construction: cells are stored level by level, root
+/// first, so parents always precede children and every level is a
+/// contiguous slice. A node's non-empty children are appended consecutively
+/// (in octant order), making them a contiguous segment as well. `cells`
+/// must be empty on entry.
+fn build_bfs(keys: &[u64], cells: &mut Vec<Cell>, n: usize, n_leaf: usize, max_level: u32) {
+    fn blank() -> Cell {
+        Cell {
+            cen: [0.0; 3],
+            rho: 0.0,
+            mass: 0.0,
+            first: 0,
+            count: 0,
+            first_child: 0,
+            child_mask: 0,
+            leaf: false,
+            level: 0,
         }
-        if hi > lo {
-            let cid = build_rec(keys, cells, level + 1, lo, hi, n_leaf, max_level);
-            cells[id].children[oct as usize] = cid as i32;
-        }
-        lo = hi;
     }
-    id
+    cells.push(blank());
+    // FIFO queue of (cell id, level, start, end) ranges still to expand.
+    let mut queue: Vec<(usize, u32, usize, usize)> = vec![(0, 0, 0, n)];
+    let mut head = 0usize;
+    while head < queue.len() {
+        let (id, level, start, end) = queue[head];
+        head += 1;
+        let count = end - start;
+        let leaf = count <= n_leaf || level >= max_level;
+        cells[id].first = start;
+        cells[id].count = count;
+        cells[id].leaf = leaf;
+        cells[id].level = level as u8;
+        if leaf {
+            continue;
+        }
+        // Child octant = the 3 bits at position `shift`. Keys are sorted, so
+        // each octant occupies a contiguous range. Children are pushed in
+        // octant order and consecutively: record the segment start + mask.
+        let shift = 3 * (max_level - (level + 1));
+        let mut lo = start;
+        let mut mask = 0u8;
+        for oct in 0..8u64 {
+            let mut hi = lo;
+            while hi < end && ((keys[hi] >> shift) & 0b111) == oct {
+                hi += 1;
+            }
+            if hi > lo {
+                let cid = cells.len();
+                if mask == 0 {
+                    cells[id].first_child = cid as u32;
+                }
+                mask |= 1 << oct;
+                cells.push(blank());
+                queue.push((cid, level + 1, lo, hi));
+            }
+            lo = hi;
+        }
+        cells[id].child_mask = mask;
+    }
 }
 
 #[cfg(test)]
@@ -480,6 +534,31 @@ mod tests {
     }
 
     #[test]
+    fn bfs_layout_invariants() {
+        let parts = plummer(4096, [0.0; 3], 99);
+        let tree = Octree::build(&parts, 16);
+        // Levels are nondecreasing (contiguous level slices).
+        for w in tree.cells.windows(2) {
+            assert!(w[0].level <= w[1].level);
+        }
+        for (i, cell) in tree.cells.iter().enumerate() {
+            let kids: Vec<i32> = cell.children().iter().copied().filter(|&c| c >= 0).collect();
+            if kids.is_empty() {
+                assert!(cell.leaf);
+                continue;
+            }
+            assert!(!cell.leaf);
+            // Children form a contiguous segment after the parent, in order.
+            let first = kids[0] as usize;
+            assert!(first > i, "parent {i} before child {first}");
+            for (k, &c) in kids.iter().enumerate() {
+                assert_eq!(c as usize, first + k, "children of {i} contiguous");
+                assert_eq!(tree.cells[c as usize].level, cell.level + 1);
+            }
+        }
+    }
+
+    #[test]
     fn degenerate_points() {
         // All points identical -> can't be split further; single leaf holds all.
         let parts = vec![
@@ -514,7 +593,10 @@ mod tests {
             for (a, b) in fresh.cells.iter().zip(rebuilt.cells.iter()) {
                 assert_eq!(a.first, b.first);
                 assert_eq!(a.count, b.count);
-                assert_eq!(a.children, b.children);
+                assert_eq!(a.children(), b.children());
+                assert_eq!(a.first_child, b.first_child);
+                assert_eq!(a.child_mask, b.child_mask);
+                assert_eq!(a.child_count(), b.child_count());
                 assert_eq!(a.leaf, b.leaf);
                 assert_eq!(a.level, b.level);
                 assert_eq!(a.cen, b.cen);
@@ -574,7 +656,7 @@ mod tests {
         for i in (0..com.cells.len()).rev() {
             let cell = sph.cells[i];
             if !sph.is_leaf(i) {
-                for &c in &cell.children {
+                for &c in &cell.children() {
                     if c >= 0 {
                         let ch = sph.cells[c as usize];
                         let d = dist(ch.cen, cell.cen);

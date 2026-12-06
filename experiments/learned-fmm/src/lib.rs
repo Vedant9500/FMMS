@@ -512,7 +512,7 @@ pub fn extract_nodes(parts: &[Particle], tree: &Octree) -> Vec<NodeFeatures> {
     let mut nodes = Vec::with_capacity(tree.cells.len());
     for c in &tree.cells {
         let mut children: [Option<usize>; 8] = [None; 8];
-        for (o, &ch) in c.children.iter().enumerate() {
+        for (o, &ch) in c.children().iter().enumerate() {
             if ch >= 0 {
                 children[o] = Some(ch as usize);
             }
@@ -528,7 +528,7 @@ pub fn extract_nodes(parts: &[Particle], tree: &Octree) -> Vec<NodeFeatures> {
         };
         let pids = if c.leaf { ids } else { Vec::new() };
         nodes.push(NodeFeatures {
-            level: c.level,
+            level: c.level as u32,
             center: c.cen,
             rho: c.rho,
             mass: c.mass,
@@ -597,12 +597,12 @@ pub fn build_graph_x(
 ) -> InteractionGraph {
     let ncells = tree.cells.len();
     let pipe = pipeline(parts, tree, p);
-    let (off, idx) = tree.levels_csr();
+    let off = tree.level_bounds();
     let mut incoming: Vec<Vec<usize>> = vec![Vec::new(); ncells];
     for l in 0..off.len() - 1 {
-        let cells = &idx[off[l]..off[l + 1]];
-        for &b in cells {
-            for &a in cells {
+        let cells = off[l]..off[l + 1];
+        for b in cells.clone() {
+            for a in cells.clone() {
                 if a != b
                     && fmm::mac::accept(a, b, &tree.cells, &pipe.pows, &pipe.binom, p, eps, &pipe.fmin)
                 {
@@ -612,16 +612,17 @@ pub fn build_graph_x(
         }
     }
     if xlevel == 1 {
-        let levels: Vec<&[usize]> = (0..off.len() - 1).map(|l| &idx[off[l]..off[l + 1]]).collect();
+        let levels: Vec<std::ops::Range<usize>> =
+            (0..off.len() - 1).map(|l| off[l]..off[l + 1]).collect();
         for (li, cells) in levels.iter().enumerate() {
-            for &b in *cells {
+            for b in cells.clone() {
                 let mut cand: Vec<(f64, usize)> = Vec::new();
                 for dl in [-1i32, 1] {
                     let nl = li as i32 + dl;
                     if nl < 0 || nl >= levels.len() as i32 {
                         continue;
                     }
-                    for &a in levels[nl as usize] {
+                    for a in levels[nl as usize].clone() {
                         if fmm::mac::accept(
                             a, b, &tree.cells, &pipe.pows, &pipe.binom, p, eps, &pipe.fmin,
                         ) {
