@@ -1,5 +1,25 @@
 # TODO — remaining Phase-1 gates + session log
 
+## Session log — 2026-12-06: quick-wins bundle (parallel CSR/power; prefetch + unroll-4 rejected by measurement)
+
+- `build_dst_csr`: histogram + scatter passes parallelized per worker
+  list (serial prefix scan between); output bit-identical to serial.
+  Partition phase 23-25 -> 8-14 ms.
+- `multipole_power{,_half}_into` take `nthreads`, parallel over cell
+  ranges in the workspace paths (per-cell sums independent).
+- `n_leaf` re-sweep post-Stage 2 (profile totals): 96: 1.23s, 128:
+  1.09s, 160: 1.33s, 192: 1.50s, 256: 1.54s — 128 still optimal, no
+  default change.
+- REJECTED by A/B measurement: software prefetch of next-chunk srcs in
+  `m2l8` (replay 376 vs 382 ms median, no gain — hardware prefetch
+  covers it); `p2p_pair_avx512` unroll-4 prototype (record median
+  445 vs 444 ms with unroll-2 — Zen 4 register pressure offsets saved
+  loads; reverted).
+
+Energy gate 60 steps: 1.23-1.24 -> 1.12 s/step after Stage 2 baseline;
+drift 4.965e-6 / momentum 4.5e-15 unchanged. 47 fmm unit + integration,
+exit gate rms 4.88e-5, 58 visual green.
+
 ## Session log — 2026-12-06: memory_fix Stage 2 (zero-churn workspace, Bodies split, padded stacks, fused accept_mutual)
 
 All four Stage-2 items landed (skipped when Stages 1/3/4 were done):

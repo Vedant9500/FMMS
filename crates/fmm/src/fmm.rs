@@ -153,7 +153,7 @@ impl Fmm {
             } else {
                 crate::moments::compute_moments(&coords, &self.tree, p, &mut ws.moments);
             }
-            crate::moments::multipole_power_into(&ws.moments, ncells, p, &mut ws.pows);
+            crate::moments::multipole_power_into(&ws.moments, ncells, p, &mut ws.pows, nthreads);
             if nthreads > 1 {
                 crate::mac::f_prepass_par_into(&coords, &self.tree, nthreads, &mut ws.f, &mut ws.fmin);
             } else {
@@ -241,7 +241,7 @@ impl Fmm {
                 &mut ws.moments_half,
                 nthreads,
             );
-            crate::moments::multipole_power_half_into(&ws.moments_half, ncells, p, &mut ws.pows);
+            crate::moments::multipole_power_half_into(&ws.moments_half, ncells, p, &mut ws.pows, nthreads);
             crate::mac::f_prepass_par_into(&coords, &self.tree, nthreads, &mut ws.f, &mut ws.fmin);
         }
         let binom = crate::moments::binomials(p);

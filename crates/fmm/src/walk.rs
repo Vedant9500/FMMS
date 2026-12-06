@@ -543,14 +543,32 @@ pub struct DstCsr {
 }
 
 /// Two-pass lock-free build of the directed CSR from per-worker pair lists.
+/// Histogram and scatter passes run in parallel (one task per worker list,
+/// writing only its own `counts[t]`/`cursor[t]` segments); the prefix scan
+/// between them is serial over `(cell, thread)`. Output is identical to the
+/// fully serial build.
 pub fn build_dst_csr(lists: &[Vec<(u32, u32)>], ncells: usize) -> DstCsr {
     let nt = lists.len();
     let mut counts = vec![0u32; nt * ncells];
-    for (t, list) in lists.iter().enumerate() {
-        let base = t * ncells;
-        for &(a, b) in list {
-            counts[base + a as usize] += 1;
-            counts[base + b as usize] += 1;
+    if nt > 1 && ncells > 0 {
+        let mut pieces = counts.chunks_mut(ncells);
+        std::thread::scope(|s| {
+            for (list, piece) in lists.iter().zip(pieces.by_ref()) {
+                s.spawn(move || {
+                    for &(a, b) in list {
+                        piece[a as usize] += 1;
+                        piece[b as usize] += 1;
+                    }
+                });
+            }
+        });
+    } else {
+        for (t, list) in lists.iter().enumerate() {
+            let base = t * ncells;
+            for &(a, b) in list {
+                counts[base + a as usize] += 1;
+                counts[base + b as usize] += 1;
+            }
         }
     }
     let mut row_ptr = vec![0usize; ncells + 1];
@@ -565,15 +583,37 @@ pub fn build_dst_csr(lists: &[Vec<(u32, u32)>], ncells: usize) -> DstCsr {
         row_ptr[c + 1] = row_ptr[c] + sum;
     }
     let mut src = vec![0u32; row_ptr[ncells]];
-    for (t, list) in lists.iter().enumerate() {
-        let base = t * ncells;
-        for &(a, b) in list {
-            let ia = base + a as usize;
-            src[cursor[ia] as usize] = b;
-            cursor[ia] += 1;
-            let ib = base + b as usize;
-            src[cursor[ib] as usize] = a;
-            cursor[ib] += 1;
+    if nt > 1 && ncells > 0 {
+        let src_ptr = crate::SendPtr(src.as_mut_ptr());
+        let mut pieces = cursor.chunks_mut(ncells);
+        std::thread::scope(|s| {
+            for (list, piece) in lists.iter().zip(pieces.by_ref()) {
+                let src_ptr = crate::SendPtr(src_ptr.ptr());
+                s.spawn(move || {
+                    for &(a, b) in list {
+                        unsafe {
+                            let ia = a as usize;
+                            *src_ptr.ptr().add(piece[ia] as usize) = b;
+                            piece[ia] += 1;
+                            let ib = b as usize;
+                            *src_ptr.ptr().add(piece[ib] as usize) = a;
+                            piece[ib] += 1;
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        for (t, list) in lists.iter().enumerate() {
+            let base = t * ncells;
+            for &(a, b) in list {
+                let ia = base + a as usize;
+                src[cursor[ia] as usize] = b;
+                cursor[ia] += 1;
+                let ib = base + b as usize;
+                src[cursor[ib] as usize] = a;
+                cursor[ib] += 1;
+            }
         }
     }
     DstCsr { row_ptr, src }

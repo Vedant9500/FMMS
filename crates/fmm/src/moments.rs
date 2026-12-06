@@ -149,16 +149,12 @@ pub fn compute_moments_par(
 /// `cells.len() * (p+1)` values P_n (already square-rooted).
 pub fn multipole_power(moments: &[C], ncells: usize, p: usize) -> Vec<f64> {
     let mut pp = Vec::new();
-    multipole_power_into(moments, ncells, p, &mut pp);
+    multipole_power_into(moments, ncells, p, &mut pp, 1);
     pp
 }
 
-/// Buffer-reusing `multipole_power` (workspace path); assigns every entry.
-pub fn multipole_power_into(moments: &[C], ncells: usize, p: usize, pp: &mut Vec<f64>) {
+fn power_cells_full(moments: &[C], ncells: usize, p: usize, fact: &[f64], pp: &mut [f64]) {
     let dim = crate::harmonic::dim(p);
-    let fact = factorials(p);
-    pp.clear();
-    pp.resize(ncells * (p + 1), 0.0);
     for c in 0..ncells {
         let off = c * dim;
         for n in 0..=p {
@@ -172,6 +168,39 @@ pub fn multipole_power_into(moments: &[C], ncells: usize, p: usize, pp: &mut Vec
             pp[c * (p + 1) + n] = s.sqrt();
         }
     }
+}
+
+/// Buffer-reusing `multipole_power` (workspace path); assigns every entry.
+/// Parallel over disjoint cell ranges when `nthreads > 1` (per-cell sums are
+/// independent, so results are identical to the serial pass).
+pub fn multipole_power_into(
+    moments: &[C],
+    ncells: usize,
+    p: usize,
+    pp: &mut Vec<f64>,
+    nthreads: usize,
+) {
+    let fact = factorials(p);
+    pp.clear();
+    pp.resize(ncells * (p + 1), 0.0);
+    if nthreads <= 1 || ncells == 0 {
+        power_cells_full(moments, ncells, p, &fact, pp);
+        return;
+    }
+    let dim = crate::harmonic::dim(p);
+    let cell_chunk = ncells.div_ceil(nthreads).max(1);
+    std::thread::scope(|s| {
+        for (ms, ps) in moments
+            .chunks(cell_chunk * dim)
+            .zip(pp.chunks_mut(cell_chunk * (p + 1)))
+        {
+            let fact = &fact;
+            s.spawn(move || {
+                let nc_local = ps.len() / (p + 1);
+                power_cells_full(ms, nc_local, p, fact, ps);
+            });
+        }
+    });
 }
 
 /// Half-size P2M for one leaf cell (`m ≥ 0` coefficients only).
@@ -311,21 +340,12 @@ pub fn compute_moments_half_par(
 /// Half-size multipole power; m > 0 occurs in ± pairs with equal |M|.
 pub fn multipole_power_half(exp: &crate::harmonic::HalfExp, ncells: usize, p: usize) -> Vec<f64> {
     let mut pp = Vec::new();
-    multipole_power_half_into(exp, ncells, p, &mut pp);
+    multipole_power_half_into(exp, ncells, p, &mut pp, 1);
     pp
 }
 
-/// Buffer-reusing `multipole_power_half` (workspace path); assigns every entry.
-pub fn multipole_power_half_into(
-    exp: &crate::harmonic::HalfExp,
-    ncells: usize,
-    p: usize,
-    pp: &mut Vec<f64>,
-) {
+fn power_cells_half(re: &[f64], im: &[f64], ncells: usize, p: usize, fact: &[f64], pp: &mut [f64]) {
     let dh = crate::harmonic::dim_half(p);
-    let fact = factorials(p);
-    pp.clear();
-    pp.resize(ncells * (p + 1), 0.0);
     for c in 0..ncells {
         let off = c * dh;
         for n in 0..=p {
@@ -333,13 +353,47 @@ pub fn multipole_power_half_into(
             let mut i = off + crate::harmonic::hidx(n, 0);
             for m in 0..=n {
                 let w = fact[n - m] * fact[n + m];
-                let mag2 = exp.re[i] * exp.re[i] + exp.im[i] * exp.im[i];
+                let mag2 = re[i] * re[i] + im[i] * im[i];
                 s += if m == 0 { w * mag2 } else { 2.0 * w * mag2 };
                 i += 1;
             }
             pp[c * (p + 1) + n] = s.sqrt();
         }
     }
+}
+
+/// Buffer-reusing `multipole_power_half` (workspace path); assigns every
+/// entry. Parallel over disjoint cell ranges when `nthreads > 1`.
+pub fn multipole_power_half_into(
+    exp: &crate::harmonic::HalfExp,
+    ncells: usize,
+    p: usize,
+    pp: &mut Vec<f64>,
+    nthreads: usize,
+) {
+    let fact = factorials(p);
+    pp.clear();
+    pp.resize(ncells * (p + 1), 0.0);
+    if nthreads <= 1 || ncells == 0 {
+        power_cells_half(&exp.re, &exp.im, ncells, p, &fact, pp);
+        return;
+    }
+    let dh = crate::harmonic::dim_half(p);
+    let cell_chunk = ncells.div_ceil(nthreads).max(1);
+    std::thread::scope(|s| {
+        for ((re, im), ps) in exp
+            .re
+            .chunks(cell_chunk * dh)
+            .zip(exp.im.chunks(cell_chunk * dh))
+            .zip(pp.chunks_mut(cell_chunk * (p + 1)))
+        {
+            let fact = &fact;
+            s.spawn(move || {
+                let nc_local = ps.len() / (p + 1);
+                power_cells_half(re, im, nc_local, p, fact, ps);
+            });
+        }
+    });
 }
 
 #[cfg(test)]
