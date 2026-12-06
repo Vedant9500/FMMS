@@ -7,106 +7,106 @@
 //! with the identical dx/dy/dz and inv3 on both sides, so the total force
 //! vanishes to machine precision in either path.
 
-use crate::bodies::Bodies;
+use crate::bodies::{BodyAccumView, BodyCoords};
 
 /// Scalar mutual kernel for one leaf cell (i < j pairs).
-pub fn p2p_self_scalar(b: &mut Bodies, first: usize, count: usize) {
+pub fn p2p_self_scalar(coords: &BodyCoords, accum: &mut BodyAccumView, first: usize, count: usize) {
     for i in 0..count {
-        let xi = b.x[first + i];
-        let yi = b.y[first + i];
-        let zi = b.z[first + i];
-        let mi = b.m[first + i];
+        let xi = coords.x[first + i];
+        let yi = coords.y[first + i];
+        let zi = coords.z[first + i];
+        let mi = coords.m[first + i];
         let mut axi = 0.0;
         let mut ayi = 0.0;
         let mut azi = 0.0;
         let mut poti = 0.0;
         for j in i + 1..count {
-            let dx = b.x[first + j] - xi;
-            let dy = b.y[first + j] - yi;
-            let dz = b.z[first + j] - zi;
+            let dx = coords.x[first + j] - xi;
+            let dy = coords.y[first + j] - yi;
+            let dz = coords.z[first + j] - zi;
             let r2 = dx * dx + dy * dy + dz * dz;
             let inv = 1.0 / r2.sqrt();
             let inv3 = inv * inv * inv;
-            let mj = b.m[first + j];
+            let mj = coords.m[first + j];
             axi += mj * inv3 * dx;
             ayi += mj * inv3 * dy;
             azi += mj * inv3 * dz;
             poti += mj * inv;
             let fm = mi * inv3;
-            b.ax[first + j] -= fm * dx;
-            b.ay[first + j] -= fm * dy;
-            b.az[first + j] -= fm * dz;
-            b.pot[first + j] += mi * inv;
+            accum.ax[first + j] -= fm * dx;
+            accum.ay[first + j] -= fm * dy;
+            accum.az[first + j] -= fm * dz;
+            accum.pot[first + j] += mi * inv;
         }
-        b.ax[first + i] += axi;
-        b.ay[first + i] += ayi;
-        b.az[first + i] += azi;
-        b.pot[first + i] += poti;
+        accum.ax[first + i] += axi;
+        accum.ay[first + i] += ayi;
+        accum.az[first + i] += azi;
+        accum.pot[first + i] += poti;
     }
 }
 
 /// Scalar mutual kernel between two leaf cells (all i × j pairs).
 pub fn p2p_pair_scalar(
-    b: &mut Bodies,
+    coords: &BodyCoords, accum: &mut BodyAccumView,
     a_first: usize,
     a_count: usize,
     b_first: usize,
     b_count: usize,
 ) {
     for i in 0..a_count {
-        let xi = b.x[a_first + i];
-        let yi = b.y[a_first + i];
-        let zi = b.z[a_first + i];
-        let mi = b.m[a_first + i];
+        let xi = coords.x[a_first + i];
+        let yi = coords.y[a_first + i];
+        let zi = coords.z[a_first + i];
+        let mi = coords.m[a_first + i];
         let mut axi = 0.0;
         let mut ayi = 0.0;
         let mut azi = 0.0;
         let mut poti = 0.0;
         for j in 0..b_count {
-            let dx = b.x[b_first + j] - xi;
-            let dy = b.y[b_first + j] - yi;
-            let dz = b.z[b_first + j] - zi;
+            let dx = coords.x[b_first + j] - xi;
+            let dy = coords.y[b_first + j] - yi;
+            let dz = coords.z[b_first + j] - zi;
             let r2 = dx * dx + dy * dy + dz * dz;
             let inv = 1.0 / r2.sqrt();
             let inv3 = inv * inv * inv;
-            let mj = b.m[b_first + j];
+            let mj = coords.m[b_first + j];
             axi += mj * inv3 * dx;
             ayi += mj * inv3 * dy;
             azi += mj * inv3 * dz;
             poti += mj * inv;
             let fm = mi * inv3;
-            b.ax[b_first + j] -= fm * dx;
-            b.ay[b_first + j] -= fm * dy;
-            b.az[b_first + j] -= fm * dz;
-            b.pot[b_first + j] += mi * inv;
+            accum.ax[b_first + j] -= fm * dx;
+            accum.ay[b_first + j] -= fm * dy;
+            accum.az[b_first + j] -= fm * dz;
+            accum.pot[b_first + j] += mi * inv;
         }
-        b.ax[a_first + i] += axi;
-        b.ay[a_first + i] += ayi;
-        b.az[a_first + i] += azi;
-        b.pot[a_first + i] += poti;
+        accum.ax[a_first + i] += axi;
+        accum.ay[a_first + i] += ayi;
+        accum.az[a_first + i] += azi;
+        accum.pot[a_first + i] += poti;
     }
 }
 
 /// Scalar mutual update for a single pair; shared by the AVX-512 kernels' tails.
 #[inline(always)]
-fn scalar_mutual(b: &mut Bodies, first: usize, i: usize, j: usize) {
-    let dx = b.x[first + j] - b.x[first + i];
-    let dy = b.y[first + j] - b.y[first + i];
-    let dz = b.z[first + j] - b.z[first + i];
+fn scalar_mutual(coords: &BodyCoords, accum: &mut BodyAccumView, first: usize, i: usize, j: usize) {
+    let dx = coords.x[first + j] - coords.x[first + i];
+    let dy = coords.y[first + j] - coords.y[first + i];
+    let dz = coords.z[first + j] - coords.z[first + i];
     let r2 = dx * dx + dy * dy + dz * dz;
     let inv = 1.0 / r2.sqrt();
     let inv3 = inv * inv * inv;
-    let mi = b.m[first + i];
-    let mj = b.m[first + j];
-    b.ax[first + i] += mj * inv3 * dx;
-    b.ay[first + i] += mj * inv3 * dy;
-    b.az[first + i] += mj * inv3 * dz;
-    b.pot[first + i] += mj * inv;
+    let mi = coords.m[first + i];
+    let mj = coords.m[first + j];
+    accum.ax[first + i] += mj * inv3 * dx;
+    accum.ay[first + i] += mj * inv3 * dy;
+    accum.az[first + i] += mj * inv3 * dz;
+    accum.pot[first + i] += mj * inv;
     let fm = mi * inv3;
-    b.ax[first + j] -= fm * dx;
-    b.ay[first + j] -= fm * dy;
-    b.az[first + j] -= fm * dz;
-    b.pot[first + j] += mi * inv;
+    accum.ax[first + j] -= fm * dx;
+    accum.ay[first + j] -= fm * dy;
+    accum.az[first + j] -= fm * dz;
+    accum.pot[first + j] += mi * inv;
 }
 
 /// AVX-512 FP64 kernel for one leaf cell, i-unrolled 2. j-lanes start at i+1 so
@@ -114,7 +114,7 @@ fn scalar_mutual(b: &mut Bodies, first: usize, i: usize, j: usize) {
 /// final partial block uses masked lanes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn p2p_self_avx512(b: &mut Bodies, first: usize, count: usize) {
+unsafe fn p2p_self_avx512(coords: &BodyCoords, accum: &mut BodyAccumView, first: usize, count: usize) {
     use std::arch::x86_64::*;
     let three = _mm512_set1_pd(3.0);
     let half = _mm512_set1_pd(0.5);
@@ -123,14 +123,14 @@ unsafe fn p2p_self_avx512(b: &mut Bodies, first: usize, count: usize) {
     while i + 2 <= count {
         let i0 = i;
         let i1 = i + 1;
-        let x0 = _mm512_set1_pd(b.x[first + i0]);
-        let y0 = _mm512_set1_pd(b.y[first + i0]);
-        let z0 = _mm512_set1_pd(b.z[first + i0]);
-        let x1 = _mm512_set1_pd(b.x[first + i1]);
-        let y1 = _mm512_set1_pd(b.y[first + i1]);
-        let z1 = _mm512_set1_pd(b.z[first + i1]);
-        let m0 = _mm512_set1_pd(b.m[first + i0]);
-        let m1 = _mm512_set1_pd(b.m[first + i1]);
+        let x0 = _mm512_set1_pd(coords.x[first + i0]);
+        let y0 = _mm512_set1_pd(coords.y[first + i0]);
+        let z0 = _mm512_set1_pd(coords.z[first + i0]);
+        let x1 = _mm512_set1_pd(coords.x[first + i1]);
+        let y1 = _mm512_set1_pd(coords.y[first + i1]);
+        let z1 = _mm512_set1_pd(coords.z[first + i1]);
+        let m0 = _mm512_set1_pd(coords.m[first + i0]);
+        let m1 = _mm512_set1_pd(coords.m[first + i1]);
         let mut a0x = zero;
         let mut a0y = zero;
         let mut a0z = zero;
@@ -139,14 +139,14 @@ unsafe fn p2p_self_avx512(b: &mut Bodies, first: usize, count: usize) {
         let mut a1y = zero;
         let mut a1z = zero;
         let mut p1 = zero;
-        scalar_mutual(b, first, i0, i1);
+        scalar_mutual(coords, accum, first, i0, i1);
         let mut jj = i1 + 1;
         while jj + 8 <= count {
             let o = jj;
-            let xb = _mm512_loadu_pd(b.x.as_ptr().add(first + o));
-            let yb = _mm512_loadu_pd(b.y.as_ptr().add(first + o));
-            let zb = _mm512_loadu_pd(b.z.as_ptr().add(first + o));
-            let mb = _mm512_loadu_pd(b.m.as_ptr().add(first + o));
+            let xb = _mm512_loadu_pd(coords.x.as_ptr().add(first + o));
+            let yb = _mm512_loadu_pd(coords.y.as_ptr().add(first + o));
+            let zb = _mm512_loadu_pd(coords.z.as_ptr().add(first + o));
+            let mb = _mm512_loadu_pd(coords.m.as_ptr().add(first + o));
             let dx0 = _mm512_sub_pd(xb, x0);
             let dy0 = _mm512_sub_pd(yb, y0);
             let dz0 = _mm512_sub_pd(zb, z0);
@@ -193,24 +193,24 @@ unsafe fn p2p_self_avx512(b: &mut Bodies, first: usize, count: usize) {
             a1z = _mm512_fmadd_pd(fb, dz1, a1z);
             p1 = _mm512_fmadd_pd(mb, invb, p1);
             let fm1 = _mm512_mul_pd(m1, inv3b);
-            let axj = _mm512_loadu_pd(b.ax.as_ptr().add(first + o));
+            let axj = _mm512_loadu_pd(accum.ax.as_ptr().add(first + o));
             _mm512_storeu_pd(
-                b.ax.as_mut_ptr().add(first + o),
+                accum.ax.as_mut_ptr().add(first + o),
                 _mm512_fnmadd_pd(fm0, dx0, _mm512_fnmadd_pd(fm1, dx1, axj)),
             );
-            let ayj = _mm512_loadu_pd(b.ay.as_ptr().add(first + o));
+            let ayj = _mm512_loadu_pd(accum.ay.as_ptr().add(first + o));
             _mm512_storeu_pd(
-                b.ay.as_mut_ptr().add(first + o),
+                accum.ay.as_mut_ptr().add(first + o),
                 _mm512_fnmadd_pd(fm0, dy0, _mm512_fnmadd_pd(fm1, dy1, ayj)),
             );
-            let azj = _mm512_loadu_pd(b.az.as_ptr().add(first + o));
+            let azj = _mm512_loadu_pd(accum.az.as_ptr().add(first + o));
             _mm512_storeu_pd(
-                b.az.as_mut_ptr().add(first + o),
+                accum.az.as_mut_ptr().add(first + o),
                 _mm512_fnmadd_pd(fm0, dz0, _mm512_fnmadd_pd(fm1, dz1, azj)),
             );
-            let pj = _mm512_loadu_pd(b.pot.as_ptr().add(first + o));
+            let pj = _mm512_loadu_pd(accum.pot.as_ptr().add(first + o));
             _mm512_storeu_pd(
-                b.pot.as_mut_ptr().add(first + o),
+                accum.pot.as_mut_ptr().add(first + o),
                 _mm512_fmadd_pd(m0, inv, _mm512_fmadd_pd(m1, invb, pj)),
             );
             jj += 8;
@@ -219,10 +219,10 @@ unsafe fn p2p_self_avx512(b: &mut Bodies, first: usize, count: usize) {
             let rem = count - jj;
             let k = ((1u32 << rem) - 1) as __mmask8;
             let o = first + jj;
-            let xb = _mm512_maskz_loadu_pd(k, b.x.as_ptr().add(o));
-            let yb = _mm512_maskz_loadu_pd(k, b.y.as_ptr().add(o));
-            let zb = _mm512_maskz_loadu_pd(k, b.z.as_ptr().add(o));
-            let mb = _mm512_maskz_loadu_pd(k, b.m.as_ptr().add(o));
+            let xb = _mm512_maskz_loadu_pd(k, coords.x.as_ptr().add(o));
+            let yb = _mm512_maskz_loadu_pd(k, coords.y.as_ptr().add(o));
+            let zb = _mm512_maskz_loadu_pd(k, coords.z.as_ptr().add(o));
+            let mb = _mm512_maskz_loadu_pd(k, coords.m.as_ptr().add(o));
 
             let dx0 = _mm512_sub_pd(xb, x0);
             let dy0 = _mm512_sub_pd(yb, y0);
@@ -280,44 +280,44 @@ unsafe fn p2p_self_avx512(b: &mut Bodies, first: usize, count: usize) {
             daz = _mm512_fmadd_pd(fm1, dz1, daz);
             dpot = _mm512_fmadd_pd(m1, invb, dpot);
 
-            let axj = _mm512_maskz_loadu_pd(k, b.ax.as_ptr().add(o));
+            let axj = _mm512_maskz_loadu_pd(k, accum.ax.as_ptr().add(o));
             _mm512_mask_storeu_pd(
-                b.ax.as_mut_ptr().add(o),
+                accum.ax.as_mut_ptr().add(o),
                 k,
                 _mm512_mask_sub_pd(axj, k, axj, dax),
             );
-            let ayj = _mm512_maskz_loadu_pd(k, b.ay.as_ptr().add(o));
+            let ayj = _mm512_maskz_loadu_pd(k, accum.ay.as_ptr().add(o));
             _mm512_mask_storeu_pd(
-                b.ay.as_mut_ptr().add(o),
+                accum.ay.as_mut_ptr().add(o),
                 k,
                 _mm512_mask_sub_pd(ayj, k, ayj, day),
             );
-            let azj = _mm512_maskz_loadu_pd(k, b.az.as_ptr().add(o));
+            let azj = _mm512_maskz_loadu_pd(k, accum.az.as_ptr().add(o));
             _mm512_mask_storeu_pd(
-                b.az.as_mut_ptr().add(o),
+                accum.az.as_mut_ptr().add(o),
                 k,
                 _mm512_mask_sub_pd(azj, k, azj, daz),
             );
-            let pj = _mm512_maskz_loadu_pd(k, b.pot.as_ptr().add(o));
+            let pj = _mm512_maskz_loadu_pd(k, accum.pot.as_ptr().add(o));
             _mm512_mask_storeu_pd(
-                b.pot.as_mut_ptr().add(o),
+                accum.pot.as_mut_ptr().add(o),
                 k,
                 _mm512_mask_add_pd(pj, k, pj, dpot),
             );
         }
-        b.ax[first + i0] += hsum512(a0x);
-        b.ay[first + i0] += hsum512(a0y);
-        b.az[first + i0] += hsum512(a0z);
-        b.pot[first + i0] += hsum512(p0);
-        b.ax[first + i1] += hsum512(a1x);
-        b.ay[first + i1] += hsum512(a1y);
-        b.az[first + i1] += hsum512(a1z);
-        b.pot[first + i1] += hsum512(p1);
+        accum.ax[first + i0] += hsum512(a0x);
+        accum.ay[first + i0] += hsum512(a0y);
+        accum.az[first + i0] += hsum512(a0z);
+        accum.pot[first + i0] += hsum512(p0);
+        accum.ax[first + i1] += hsum512(a1x);
+        accum.ay[first + i1] += hsum512(a1y);
+        accum.az[first + i1] += hsum512(a1z);
+        accum.pot[first + i1] += hsum512(p1);
         i += 2;
     }
     for i in i..count {
         for j in i + 1..count {
-            scalar_mutual(b, first, i, j);
+            scalar_mutual(coords, accum, first, i, j);
         }
     }
 }
@@ -326,7 +326,7 @@ unsafe fn p2p_self_avx512(b: &mut Bodies, first: usize, count: usize) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn p2p_pair_row_avx512(
-    b: &mut Bodies,
+    coords: &BodyCoords, accum: &mut BodyAccumView,
     ai: usize,
     b_first: usize,
     b_count: usize,
@@ -334,10 +334,10 @@ unsafe fn p2p_pair_row_avx512(
     half: std::arch::x86_64::__m512d,
 ) {
     use std::arch::x86_64::*;
-    let xi = _mm512_set1_pd(b.x[ai]);
-    let yi = _mm512_set1_pd(b.y[ai]);
-    let zi = _mm512_set1_pd(b.z[ai]);
-    let mi = b.m[ai];
+    let xi = _mm512_set1_pd(coords.x[ai]);
+    let yi = _mm512_set1_pd(coords.y[ai]);
+    let zi = _mm512_set1_pd(coords.z[ai]);
+    let mi = coords.m[ai];
     let mut axacc = _mm512_setzero_pd();
     let mut ayacc = _mm512_setzero_pd();
     let mut azacc = _mm512_setzero_pd();
@@ -345,10 +345,10 @@ unsafe fn p2p_pair_row_avx512(
     let mut jj = 0usize;
     while jj + 8 <= b_count {
         let bp = b_first + jj;
-        let xb = _mm512_loadu_pd(b.x.as_ptr().add(bp));
-        let yb = _mm512_loadu_pd(b.y.as_ptr().add(bp));
-        let zb = _mm512_loadu_pd(b.z.as_ptr().add(bp));
-        let mb = _mm512_loadu_pd(b.m.as_ptr().add(bp));
+        let xb = _mm512_loadu_pd(coords.x.as_ptr().add(bp));
+        let yb = _mm512_loadu_pd(coords.y.as_ptr().add(bp));
+        let zb = _mm512_loadu_pd(coords.z.as_ptr().add(bp));
+        let mb = _mm512_loadu_pd(coords.m.as_ptr().add(bp));
         let dx = _mm512_sub_pd(xb, xi);
         let dy = _mm512_sub_pd(yb, yi);
         let dz = _mm512_sub_pd(zb, zi);
@@ -369,15 +369,15 @@ unsafe fn p2p_pair_row_avx512(
         azacc = _mm512_fmadd_pd(f, dz, azacc);
         potacc = _mm512_fmadd_pd(mb, inv, potacc);
         let fm = _mm512_mul_pd(_mm512_set1_pd(mi), inv3);
-        let axj = _mm512_loadu_pd(b.ax.as_ptr().add(bp));
-        _mm512_storeu_pd(b.ax.as_mut_ptr().add(bp), _mm512_fnmadd_pd(fm, dx, axj));
-        let ayj = _mm512_loadu_pd(b.ay.as_ptr().add(bp));
-        _mm512_storeu_pd(b.ay.as_mut_ptr().add(bp), _mm512_fnmadd_pd(fm, dy, ayj));
-        let azj = _mm512_loadu_pd(b.az.as_ptr().add(bp));
-        _mm512_storeu_pd(b.az.as_mut_ptr().add(bp), _mm512_fnmadd_pd(fm, dz, azj));
-        let pj = _mm512_loadu_pd(b.pot.as_ptr().add(bp));
+        let axj = _mm512_loadu_pd(accum.ax.as_ptr().add(bp));
+        _mm512_storeu_pd(accum.ax.as_mut_ptr().add(bp), _mm512_fnmadd_pd(fm, dx, axj));
+        let ayj = _mm512_loadu_pd(accum.ay.as_ptr().add(bp));
+        _mm512_storeu_pd(accum.ay.as_mut_ptr().add(bp), _mm512_fnmadd_pd(fm, dy, ayj));
+        let azj = _mm512_loadu_pd(accum.az.as_ptr().add(bp));
+        _mm512_storeu_pd(accum.az.as_mut_ptr().add(bp), _mm512_fnmadd_pd(fm, dz, azj));
+        let pj = _mm512_loadu_pd(accum.pot.as_ptr().add(bp));
         _mm512_storeu_pd(
-            b.pot.as_mut_ptr().add(bp),
+            accum.pot.as_mut_ptr().add(bp),
             _mm512_fmadd_pd(_mm512_set1_pd(mi), inv, pj),
         );
         jj += 8;
@@ -386,10 +386,10 @@ unsafe fn p2p_pair_row_avx512(
         let rem = b_count - jj;
         let k = ((1u32 << rem) - 1) as __mmask8;
         let bp = b_first + jj;
-        let xb = _mm512_maskz_loadu_pd(k, b.x.as_ptr().add(bp));
-        let yb = _mm512_maskz_loadu_pd(k, b.y.as_ptr().add(bp));
-        let zb = _mm512_maskz_loadu_pd(k, b.z.as_ptr().add(bp));
-        let mb = _mm512_maskz_loadu_pd(k, b.m.as_ptr().add(bp));
+        let xb = _mm512_maskz_loadu_pd(k, coords.x.as_ptr().add(bp));
+        let yb = _mm512_maskz_loadu_pd(k, coords.y.as_ptr().add(bp));
+        let zb = _mm512_maskz_loadu_pd(k, coords.z.as_ptr().add(bp));
+        let mb = _mm512_maskz_loadu_pd(k, coords.m.as_ptr().add(bp));
         let dx = _mm512_sub_pd(xb, xi);
         let dy = _mm512_sub_pd(yb, yi);
         let dz = _mm512_sub_pd(zb, zi);
@@ -410,23 +410,23 @@ unsafe fn p2p_pair_row_avx512(
         azacc = _mm512_mask3_fmadd_pd(f, dz, azacc, k);
         potacc = _mm512_mask3_fmadd_pd(mb, inv, potacc, k);
         let fm = _mm512_mul_pd(_mm512_set1_pd(mi), inv3);
-        let axj = _mm512_maskz_loadu_pd(k, b.ax.as_ptr().add(bp));
+        let axj = _mm512_maskz_loadu_pd(k, accum.ax.as_ptr().add(bp));
         let axj = _mm512_mask_sub_pd(axj, k, axj, _mm512_mul_pd(fm, dx));
-        _mm512_mask_storeu_pd(b.ax.as_mut_ptr().add(bp), k, axj);
-        let ayj = _mm512_maskz_loadu_pd(k, b.ay.as_ptr().add(bp));
+        _mm512_mask_storeu_pd(accum.ax.as_mut_ptr().add(bp), k, axj);
+        let ayj = _mm512_maskz_loadu_pd(k, accum.ay.as_ptr().add(bp));
         let ayj = _mm512_mask_sub_pd(ayj, k, ayj, _mm512_mul_pd(fm, dy));
-        _mm512_mask_storeu_pd(b.ay.as_mut_ptr().add(bp), k, ayj);
-        let azj = _mm512_maskz_loadu_pd(k, b.az.as_ptr().add(bp));
+        _mm512_mask_storeu_pd(accum.ay.as_mut_ptr().add(bp), k, ayj);
+        let azj = _mm512_maskz_loadu_pd(k, accum.az.as_ptr().add(bp));
         let azj = _mm512_mask_sub_pd(azj, k, azj, _mm512_mul_pd(fm, dz));
-        _mm512_mask_storeu_pd(b.az.as_mut_ptr().add(bp), k, azj);
-        let pj = _mm512_maskz_loadu_pd(k, b.pot.as_ptr().add(bp));
+        _mm512_mask_storeu_pd(accum.az.as_mut_ptr().add(bp), k, azj);
+        let pj = _mm512_maskz_loadu_pd(k, accum.pot.as_ptr().add(bp));
         let pj = _mm512_mask_add_pd(pj, k, pj, _mm512_mul_pd(_mm512_set1_pd(mi), inv));
-        _mm512_mask_storeu_pd(b.pot.as_mut_ptr().add(bp), k, pj);
+        _mm512_mask_storeu_pd(accum.pot.as_mut_ptr().add(bp), k, pj);
     }
-    b.ax[ai] += hsum512(axacc);
-    b.ay[ai] += hsum512(ayacc);
-    b.az[ai] += hsum512(azacc);
-    b.pot[ai] += hsum512(potacc);
+    accum.ax[ai] += hsum512(axacc);
+    accum.ay[ai] += hsum512(ayacc);
+    accum.az[ai] += hsum512(azacc);
+    accum.pot[ai] += hsum512(potacc);
 }
 
 /// AVX-512 FP64 kernel between two leaf cells (all i × j pairs). Two source
@@ -434,7 +434,7 @@ unsafe fn p2p_pair_row_avx512(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn p2p_pair_avx512(
-    b: &mut Bodies,
+    coords: &BodyCoords, accum: &mut BodyAccumView,
     a_first: usize,
     a_count: usize,
     b_first: usize,
@@ -448,14 +448,14 @@ unsafe fn p2p_pair_avx512(
     while i + 2 <= a_count {
         let i0 = a_first + i;
         let i1 = i0 + 1;
-        let x0 = _mm512_set1_pd(b.x[i0]);
-        let y0 = _mm512_set1_pd(b.y[i0]);
-        let z0 = _mm512_set1_pd(b.z[i0]);
-        let m0 = _mm512_set1_pd(b.m[i0]);
-        let x1 = _mm512_set1_pd(b.x[i1]);
-        let y1 = _mm512_set1_pd(b.y[i1]);
-        let z1 = _mm512_set1_pd(b.z[i1]);
-        let m1 = _mm512_set1_pd(b.m[i1]);
+        let x0 = _mm512_set1_pd(coords.x[i0]);
+        let y0 = _mm512_set1_pd(coords.y[i0]);
+        let z0 = _mm512_set1_pd(coords.z[i0]);
+        let m0 = _mm512_set1_pd(coords.m[i0]);
+        let x1 = _mm512_set1_pd(coords.x[i1]);
+        let y1 = _mm512_set1_pd(coords.y[i1]);
+        let z1 = _mm512_set1_pd(coords.z[i1]);
+        let m1 = _mm512_set1_pd(coords.m[i1]);
         let mut a0x = zero;
         let mut a0y = zero;
         let mut a0z = zero;
@@ -467,10 +467,10 @@ unsafe fn p2p_pair_avx512(
         let mut jj = 0usize;
         while jj + 8 <= b_count {
             let bp = b_first + jj;
-            let xb = _mm512_loadu_pd(b.x.as_ptr().add(bp));
-            let yb = _mm512_loadu_pd(b.y.as_ptr().add(bp));
-            let zb = _mm512_loadu_pd(b.z.as_ptr().add(bp));
-            let mb = _mm512_loadu_pd(b.m.as_ptr().add(bp));
+            let xb = _mm512_loadu_pd(coords.x.as_ptr().add(bp));
+            let yb = _mm512_loadu_pd(coords.y.as_ptr().add(bp));
+            let zb = _mm512_loadu_pd(coords.z.as_ptr().add(bp));
+            let mb = _mm512_loadu_pd(coords.m.as_ptr().add(bp));
 
             let dx0 = _mm512_sub_pd(xb, x0);
             let dy0 = _mm512_sub_pd(yb, y0);
@@ -534,24 +534,24 @@ unsafe fn p2p_pair_avx512(
             daz = _mm512_fmadd_pd(fm1, dz1, daz);
             dpot = _mm512_fmadd_pd(m1, inv1, dpot);
 
-            let axj = _mm512_loadu_pd(b.ax.as_ptr().add(bp));
-            _mm512_storeu_pd(b.ax.as_mut_ptr().add(bp), _mm512_sub_pd(axj, dax));
-            let ayj = _mm512_loadu_pd(b.ay.as_ptr().add(bp));
-            _mm512_storeu_pd(b.ay.as_mut_ptr().add(bp), _mm512_sub_pd(ayj, day));
-            let azj = _mm512_loadu_pd(b.az.as_ptr().add(bp));
-            _mm512_storeu_pd(b.az.as_mut_ptr().add(bp), _mm512_sub_pd(azj, daz));
-            let pj = _mm512_loadu_pd(b.pot.as_ptr().add(bp));
-            _mm512_storeu_pd(b.pot.as_mut_ptr().add(bp), _mm512_add_pd(pj, dpot));
+            let axj = _mm512_loadu_pd(accum.ax.as_ptr().add(bp));
+            _mm512_storeu_pd(accum.ax.as_mut_ptr().add(bp), _mm512_sub_pd(axj, dax));
+            let ayj = _mm512_loadu_pd(accum.ay.as_ptr().add(bp));
+            _mm512_storeu_pd(accum.ay.as_mut_ptr().add(bp), _mm512_sub_pd(ayj, day));
+            let azj = _mm512_loadu_pd(accum.az.as_ptr().add(bp));
+            _mm512_storeu_pd(accum.az.as_mut_ptr().add(bp), _mm512_sub_pd(azj, daz));
+            let pj = _mm512_loadu_pd(accum.pot.as_ptr().add(bp));
+            _mm512_storeu_pd(accum.pot.as_mut_ptr().add(bp), _mm512_add_pd(pj, dpot));
             jj += 8;
         }
         if jj < b_count {
             let rem = b_count - jj;
             let k = ((1u32 << rem) - 1) as __mmask8;
             let bp = b_first + jj;
-            let xb = _mm512_maskz_loadu_pd(k, b.x.as_ptr().add(bp));
-            let yb = _mm512_maskz_loadu_pd(k, b.y.as_ptr().add(bp));
-            let zb = _mm512_maskz_loadu_pd(k, b.z.as_ptr().add(bp));
-            let mb = _mm512_maskz_loadu_pd(k, b.m.as_ptr().add(bp));
+            let xb = _mm512_maskz_loadu_pd(k, coords.x.as_ptr().add(bp));
+            let yb = _mm512_maskz_loadu_pd(k, coords.y.as_ptr().add(bp));
+            let zb = _mm512_maskz_loadu_pd(k, coords.z.as_ptr().add(bp));
+            let mb = _mm512_maskz_loadu_pd(k, coords.m.as_ptr().add(bp));
 
             let dx0 = _mm512_sub_pd(xb, x0);
             let dy0 = _mm512_sub_pd(yb, y0);
@@ -615,43 +615,43 @@ unsafe fn p2p_pair_avx512(
             daz = _mm512_fmadd_pd(fm1, dz1, daz);
             dpot = _mm512_fmadd_pd(m1, inv1, dpot);
 
-            let axj = _mm512_maskz_loadu_pd(k, b.ax.as_ptr().add(bp));
+            let axj = _mm512_maskz_loadu_pd(k, accum.ax.as_ptr().add(bp));
             _mm512_mask_storeu_pd(
-                b.ax.as_mut_ptr().add(bp),
+                accum.ax.as_mut_ptr().add(bp),
                 k,
                 _mm512_mask_sub_pd(axj, k, axj, dax),
             );
-            let ayj = _mm512_maskz_loadu_pd(k, b.ay.as_ptr().add(bp));
+            let ayj = _mm512_maskz_loadu_pd(k, accum.ay.as_ptr().add(bp));
             _mm512_mask_storeu_pd(
-                b.ay.as_mut_ptr().add(bp),
+                accum.ay.as_mut_ptr().add(bp),
                 k,
                 _mm512_mask_sub_pd(ayj, k, ayj, day),
             );
-            let azj = _mm512_maskz_loadu_pd(k, b.az.as_ptr().add(bp));
+            let azj = _mm512_maskz_loadu_pd(k, accum.az.as_ptr().add(bp));
             _mm512_mask_storeu_pd(
-                b.az.as_mut_ptr().add(bp),
+                accum.az.as_mut_ptr().add(bp),
                 k,
                 _mm512_mask_sub_pd(azj, k, azj, daz),
             );
-            let pj = _mm512_maskz_loadu_pd(k, b.pot.as_ptr().add(bp));
+            let pj = _mm512_maskz_loadu_pd(k, accum.pot.as_ptr().add(bp));
             _mm512_mask_storeu_pd(
-                b.pot.as_mut_ptr().add(bp),
+                accum.pot.as_mut_ptr().add(bp),
                 k,
                 _mm512_mask_add_pd(pj, k, pj, dpot),
             );
         }
-        b.ax[i0] += hsum512(a0x);
-        b.ay[i0] += hsum512(a0y);
-        b.az[i0] += hsum512(a0z);
-        b.pot[i0] += hsum512(p0);
-        b.ax[i1] += hsum512(a1x);
-        b.ay[i1] += hsum512(a1y);
-        b.az[i1] += hsum512(a1z);
-        b.pot[i1] += hsum512(p1);
+        accum.ax[i0] += hsum512(a0x);
+        accum.ay[i0] += hsum512(a0y);
+        accum.az[i0] += hsum512(a0z);
+        accum.pot[i0] += hsum512(p0);
+        accum.ax[i1] += hsum512(a1x);
+        accum.ay[i1] += hsum512(a1y);
+        accum.az[i1] += hsum512(a1z);
+        accum.pot[i1] += hsum512(p1);
         i += 2;
     }
     if i < a_count {
-        p2p_pair_row_avx512(b, a_first + i, b_first, b_count, three, half);
+        p2p_pair_row_avx512(coords, accum, a_first + i, b_first, b_count, three, half);
     }
 }
 
@@ -663,36 +663,37 @@ unsafe fn hsum512(v: std::arch::x86_64::__m512d) -> f64 {
 }
 
 /// Mutual P2P within a leaf cell. Runtime-dispatch to AVX-512 when available.
-pub fn p2p_self(b: &mut Bodies, first: usize, count: usize) {
+pub fn p2p_self(coords: &BodyCoords, accum: &mut BodyAccumView, first: usize, count: usize) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx512f") {
             unsafe {
-                p2p_self_avx512(b, first, count);
+                p2p_self_avx512(coords, accum, first, count);
             }
             return;
         }
     }
-    p2p_self_scalar(b, first, count);
+    p2p_self_scalar(coords, accum, first, count);
 }
 
 /// Mutual P2P between two leaf cells. Runtime-dispatch to AVX-512.
-pub fn p2p_pair(b: &mut Bodies, a_first: usize, a_count: usize, b_first: usize, b_count: usize) {
+pub fn p2p_pair(coords: &BodyCoords, accum: &mut BodyAccumView, a_first: usize, a_count: usize, b_first: usize, b_count: usize) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx512f") {
             unsafe {
-                p2p_pair_avx512(b, a_first, a_count, b_first, b_count);
+                p2p_pair_avx512(coords, accum, a_first, a_count, b_first, b_count);
             }
             return;
         }
     }
-    p2p_pair_scalar(b, a_first, a_count, b_first, b_count);
+    p2p_pair_scalar(coords, accum, a_first, a_count, b_first, b_count);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bodies::Bodies;
     use crate::models::plummer;
 
     #[test]
@@ -707,8 +708,8 @@ mod tests {
         let b = Bodies::from_parts(&parts, &tree.order);
         let mut ref_ = b.clone();
         let mut simd = b.clone();
-        p2p_self_scalar(&mut ref_, 0, n);
-        unsafe { p2p_self_avx512(&mut simd, 0, n) };
+        { let (c, mut a) = ref_.split_mut(); p2p_self_scalar(&c, &mut a, 0, n); }
+        { let (c, mut a) = simd.split_mut(); unsafe { p2p_self_avx512(&c, &mut a, 0, n) } }
         for k in 0..n {
             let tol = 1e-12 * (1.0 + ref_.ax[k].abs() + simd.ax[k].abs());
             assert!((ref_.ax[k] - simd.ax[k]).abs() < tol, "ax[{k}]");
@@ -735,8 +736,8 @@ mod tests {
         let mut ref_ = b.clone();
         let mut simd = b.clone();
         let half = n / 2;
-        p2p_pair_scalar(&mut ref_, 0, half, half, n - half);
-        unsafe { p2p_pair_avx512(&mut simd, 0, half, half, n - half) };
+        { let (c, mut a) = ref_.split_mut(); p2p_pair_scalar(&c, &mut a, 0, half, half, n - half); }
+        { let (c, mut a) = simd.split_mut(); unsafe { p2p_pair_avx512(&c, &mut a, 0, half, half, n - half) } }
         for k in 0..n {
             let tol = 1e-12 * (1.0 + ref_.ax[k].abs() + simd.ax[k].abs());
             assert!((ref_.ax[k] - simd.ax[k]).abs() < tol, "ax[{k}]");
@@ -763,8 +764,8 @@ mod tests {
         for count in 1..=n {
             let mut r = b.clone();
             let mut s = b.clone();
-            p2p_self_scalar(&mut r, 0, count);
-            unsafe { p2p_self_avx512(&mut s, 0, count) };
+            { let (c, mut a) = r.split_mut(); p2p_self_scalar(&c, &mut a, 0, count); }
+            { let (c, mut a) = s.split_mut(); unsafe { p2p_self_avx512(&c, &mut a, 0, count) } }
             for k in 0..count {
                 let tol = 1e-12 * (1.0 + r.ax[k].abs() + s.ax[k].abs());
                 assert!((r.ax[k] - s.ax[k]).abs() < tol, "count={count} ax[{k}]");
@@ -792,8 +793,8 @@ mod tests {
             for b_count in 1..=33 {
                 let mut r = b.clone();
                 let mut s = b.clone();
-                p2p_pair_scalar(&mut r, 0, a_count, 40, b_count);
-                unsafe { p2p_pair_avx512(&mut s, 0, a_count, 40, b_count) };
+                { let (c, mut a) = r.split_mut(); p2p_pair_scalar(&c, &mut a, 0, a_count, 40, b_count); }
+                { let (c, mut a) = s.split_mut(); unsafe { p2p_pair_avx512(&c, &mut a, 0, a_count, 40, b_count) } }
                 for k in 0..n {
                     let tol = 1e-12 * (1.0 + r.ax[k].abs() + s.ax[k].abs());
                     assert!(
@@ -827,7 +828,7 @@ mod tests {
         for c in 0..tree.cells.len() {
             let cell = tree.cells[c];
             if tree.is_leaf(c) {
-                p2p_self(&mut b, cell.first, cell.count);
+                { let (c, mut a) = b.split_mut(); p2p_self(&c, &mut a, cell.first, cell.count); }
             }
         }
         let mut f = [0.0; 3];

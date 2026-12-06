@@ -1713,12 +1713,12 @@ fn build_refresh_tables(parts: Vec<fmm::models::Particle>) -> Result<RefreshTabl
     let d = DIM;
     let ncells = tree.cells.len();
     let mut moments = vec![fmm::harmonic::C::ZERO; ncells * d];
-    fmm::moments::compute_moments_par(&bodies, &tree, P, &mut moments, nt);
+    fmm::moments::compute_moments_par(&bodies.coords(), &tree, P, &mut moments, nt);
     let pows = fmm::moments::multipole_power(&moments, ncells, P);
     let binom = fmm::moments::binomials(P);
-    let (_, fmin) = fmm::mac::f_prepass_par(&bodies, &tree, nt);
+    let (_, fmin) = fmm::mac::f_prepass_par(&bodies.coords(), &tree, nt);
     let rec = fmm::walk::record_pairs_par(
-        &bodies, &tree, P, EPS, &pows, &binom, &fmin, &moments, nt,
+        &bodies.coords(), &tree, P, EPS, &pows, &binom, &fmin, &moments, nt, true,
     );
     let g = group_m2l(&rec.pairs, ncells);
     let ct = cell_tables(&tree, n);

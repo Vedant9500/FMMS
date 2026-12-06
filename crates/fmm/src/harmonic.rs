@@ -153,6 +153,16 @@ impl HalfExp {
         }
     }
 
+    /// Resize to `ncells` at order `p` and zero every coefficient
+    /// (workspace reuse; the `+=` kernels must not see stale values).
+    pub fn reset(&mut self, ncells: usize, p: usize) {
+        let n = ncells * dim_half(p);
+        self.re.resize(n, 0.0);
+        self.re.fill(0.0);
+        self.im.resize(n, 0.0);
+        self.im.fill(0.0);
+    }
+
     #[inline]
     pub fn cell_off(&self, c: usize, p: usize) -> usize {
         c * dim_half(p)

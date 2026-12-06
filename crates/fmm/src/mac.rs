@@ -94,9 +94,54 @@ pub fn accept(
     }
 }
 
+/// Fused mutual acceptance: `accept(a, b) && accept(b, a)` with the shared
+/// geometry (dx/dy/dz, r2, sum_rho, r) computed once. Both asymmetric
+/// checks and the `r == 0` / `denom == 0` / `est == 0` short-circuits kept,
+/// so the result is identical to the two-call form.
+pub fn accept_mutual(
+    a_idx: usize,
+    b_idx: usize,
+    cells: &[crate::tree::Cell],
+    pows: &[f64],
+    binom: &[f64],
+    p: usize,
+    eps: f64,
+    fmin: &[f64],
+) -> bool {
+    let ca = &cells[a_idx];
+    let cb = &cells[b_idx];
+    let dx = cb.cen[0] - ca.cen[0];
+    let dy = cb.cen[1] - ca.cen[1];
+    let dz = cb.cen[2] - ca.cen[2];
+    let r2 = dx * dx + dy * dy + dz * dz;
+    let sum_rho = ca.rho + cb.rho;
+    if r2 <= sum_rho * sum_rho {
+        return false;
+    }
+    let r = r2.sqrt();
+    match error_estimate(a_idx, cb, ca.mass, ca.rho, pows, binom, p, r) {
+        None => false,
+        Some(0.0) => match error_estimate(b_idx, ca, cb.mass, cb.rho, pows, binom, p, r) {
+            None => false,
+            Some(0.0) => true,
+            Some(est) => est * cb.mass / r2 < eps * fmin[a_idx],
+        },
+        Some(est) => {
+            if est * ca.mass / r2 >= eps * fmin[b_idx] {
+                return false;
+            }
+            match error_estimate(b_idx, ca, cb.mass, cb.rho, pows, binom, p, r) {
+                None => false,
+                Some(0.0) => true,
+                Some(est) => est * cb.mass / r2 < eps * fmin[a_idx],
+            }
+        }
+    }
+}
+
 /// Monopole (p=0, θ<1) tree-walk estimate of f_b for one particle.
 /// `stack` is caller-owned scratch, cleared per call.
-fn f_walk(bodies: &crate::bodies::Bodies, tree: &Octree, i: usize, stack: &mut Vec<usize>) -> f64 {
+fn f_walk(bodies: &crate::bodies::BodyCoords, tree: &Octree, i: usize, stack: &mut Vec<usize>) -> f64 {
     let pb = [bodies.x[i], bodies.y[i], bodies.z[i]];
     stack.clear();
     stack.push(0);
@@ -160,7 +205,7 @@ fn leaf_ids(tree: &Octree) -> Vec<u32> {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn flush_far_avx512(
-    bodies: &crate::bodies::Bodies,
+    bodies: &crate::bodies::BodyCoords,
     tree: &Octree,
     first: usize,
     far: &[u32],
@@ -215,7 +260,7 @@ unsafe fn flush_far_avx512(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn add_near_avx512(
-    bodies: &crate::bodies::Bodies,
+    bodies: &crate::bodies::BodyCoords,
     p_first: usize,
     p_count: usize,
     q_first: usize,
@@ -264,7 +309,7 @@ unsafe fn add_near_avx512(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn walk_leaf_avx512(
-    bodies: &crate::bodies::Bodies,
+    bodies: &crate::bodies::BodyCoords,
     tree: &Octree,
     leaf: usize,
     f: &mut [f64],
@@ -306,7 +351,7 @@ unsafe fn walk_leaf_avx512(
 }
 
 #[cfg(target_arch = "x86_64")]
-unsafe fn f_prepass_shared_avx512(bodies: &crate::bodies::Bodies, tree: &Octree, f: &mut [f64]) {
+unsafe fn f_prepass_shared_avx512(bodies: &crate::bodies::BodyCoords, tree: &Octree, f: &mut [f64]) {
     let leaves = leaf_ids(tree);
     let mut stack: Vec<usize> = Vec::with_capacity(256);
     let mut far = [0u32; FAR_BUF];
@@ -319,7 +364,7 @@ unsafe fn f_prepass_shared_avx512(bodies: &crate::bodies::Bodies, tree: &Octree,
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn f_prepass_shared_par_avx512(
-    bodies: &crate::bodies::Bodies,
+    bodies: &crate::bodies::BodyCoords,
     tree: &Octree,
     f: &mut [f64],
     nthreads: usize,
@@ -369,9 +414,10 @@ unsafe fn f_prepass_shared_par_avx512(
 
 /// Per-cell fmin from per-particle f (children appear after parents in the
 /// cell array, so the reverse sweep sees leaves first).
-fn fmin_of(f: &[f64], tree: &Octree) -> Vec<f64> {
+fn fmin_of_into(f: &[f64], tree: &Octree, fmin: &mut Vec<f64>) {
     let ncells = tree.cells.len();
-    let mut fmin = vec![f64::INFINITY; ncells];
+    fmin.clear();
+    fmin.resize(ncells, f64::INFINITY);
     for c in (0..ncells).rev() {
         let cell = tree.cells[c];
         if tree.is_leaf(c) {
@@ -390,30 +436,43 @@ fn fmin_of(f: &[f64], tree: &Octree) -> Vec<f64> {
             fmin[c] = m;
         }
     }
-    fmin
 }
 
 /// Estimate f_b = Σ_{a≠b} m_a/|x_a-x_b|² for every particle with a p=0
 /// treecode (monopole, θ<1). Returns (per-particle f_b, per-cell min).
-pub fn f_prepass(bodies: &crate::bodies::Bodies, tree: &Octree) -> (Vec<f64>, Vec<f64>) {
-    let n = bodies.x.len();
-    let mut f = vec![0.0; n];
+pub fn f_prepass(bodies: &crate::bodies::BodyCoords, tree: &Octree) -> (Vec<f64>, Vec<f64>) {
+    let mut f = Vec::new();
+    let mut fmin = Vec::new();
+    f_prepass_into(bodies, tree, &mut f, &mut fmin);
+    (f, fmin)
+}
+
+/// Buffer-reusing `f_prepass` (workspace path). `f` is zeroed first: the
+/// shared walk accumulates into it with `+=`.
+pub fn f_prepass_into(
+    bodies: &crate::bodies::BodyCoords,
+    tree: &Octree,
+    f: &mut Vec<f64>,
+    fmin: &mut Vec<f64>,
+) {
+    let n = bodies.len();
+    f.clear();
+    f.resize(n, 0.0);
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx512f") {
             unsafe {
-                f_prepass_shared_avx512(bodies, tree, &mut f);
+                f_prepass_shared_avx512(bodies, tree, f);
             }
-            let fmin = fmin_of(&f, tree);
-            return (f, fmin);
+            fmin_of_into(f, tree, fmin);
+            return;
         }
     }
     let mut stack: Vec<usize> = Vec::with_capacity(64);
     for i in 0..n {
         f[i] = f_walk(bodies, tree, i, &mut stack);
     }
-    let fmin = fmin_of(&f, tree);
-    (f, fmin)
+    fmin_of_into(f, tree, fmin);
 }
 
 /// Parallel `f_prepass`: disjoint contiguous particle ranges per thread.
@@ -421,20 +480,35 @@ pub fn f_prepass(bodies: &crate::bodies::Bodies, tree: &Octree) -> (Vec<f64>, Ve
 /// the fmin sweep is unchanged. Bodies are in Morton order, so contiguous
 /// chunks each span many octants, which balances the walk cost.
 pub fn f_prepass_par(
-    bodies: &crate::bodies::Bodies,
+    bodies: &crate::bodies::BodyCoords,
     tree: &Octree,
     nthreads: usize,
 ) -> (Vec<f64>, Vec<f64>) {
-    let n = bodies.x.len();
-    let mut f = vec![0.0; n];
+    let mut f = Vec::new();
+    let mut fmin = Vec::new();
+    f_prepass_par_into(bodies, tree, nthreads, &mut f, &mut fmin);
+    (f, fmin)
+}
+
+/// Buffer-reusing parallel `f_prepass` (workspace path); see `f_prepass_into`.
+pub fn f_prepass_par_into(
+    bodies: &crate::bodies::BodyCoords,
+    tree: &Octree,
+    nthreads: usize,
+    f: &mut Vec<f64>,
+    fmin: &mut Vec<f64>,
+) {
+    let n = bodies.len();
+    f.clear();
+    f.resize(n, 0.0);
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx512f") {
             unsafe {
-                f_prepass_shared_par_avx512(bodies, tree, &mut f, nthreads);
+                f_prepass_shared_par_avx512(bodies, tree, f, nthreads);
             }
-            let fmin = fmin_of(&f, tree);
-            return (f, fmin);
+            fmin_of_into(f, tree, fmin);
+            return;
         }
     }
     let chunk = n.div_ceil(nthreads.max(1));
@@ -449,8 +523,7 @@ pub fn f_prepass_par(
             });
         }
     });
-    let fmin = fmin_of(&f, tree);
-    (f, fmin)
+    fmin_of_into(f, tree, fmin);
 }
 
 #[cfg(test)]
@@ -473,9 +546,36 @@ mod tests {
         ];
         let tree = Octree::build(&parts, 1);
         let bodies = crate::bodies::Bodies::from_parts(&parts, &tree.order);
-        let (f, _) = f_prepass(&bodies, &tree);
+        let (f, _) = f_prepass(&bodies.coords(), &tree);
         assert!((f[0] - 2.0 / 9.0).abs() < 1e-12);
         assert!((f[1] - 1.0 / 9.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn accept_mutual_matches_pair_of_accepts() {
+        let parts = plummer(512, [0.0; 3], 11);
+        let tree = Octree::build(&parts, 16);
+        let bodies = crate::bodies::Bodies::from_parts(&parts, &tree.order);
+        let p = 6;
+        let d = crate::harmonic::dim(p);
+        let ncells = tree.cells.len();
+        let mut moments = vec![crate::harmonic::C::ZERO; ncells * d];
+        crate::moments::compute_moments(&bodies.coords(), &tree, p, &mut moments);
+        let pows = crate::moments::multipole_power(&moments, ncells, p);
+        let binom = crate::moments::binomials(p);
+        let (_, fmin) = f_prepass(&bodies.coords(), &tree);
+        for eps in [1e-6, 1e-4, 1e-2] {
+            for a in 0..ncells {
+                for b in 0..ncells {
+                    let want = accept(a, b, &tree.cells, &pows, &binom, p, eps, &fmin)
+                        && accept(b, a, &tree.cells, &pows, &binom, p, eps, &fmin);
+                    let got = accept_mutual(
+                        a, b, &tree.cells, &pows, &binom, p, eps, &fmin,
+                    );
+                    assert_eq!(got, want, "a={a} b={b} eps={eps}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -483,8 +583,8 @@ mod tests {
         let parts = plummer(2048, [0.0; 3], 11);
         let tree = Octree::build(&parts, 16);
         let bodies = crate::bodies::Bodies::from_parts(&parts, &tree.order);
-        let (f1, m1) = f_prepass(&bodies, &tree);
-        let (f2, m2) = f_prepass_par(&bodies, &tree, 8);
+        let (f1, m1) = f_prepass(&bodies.coords(), &tree);
+        let (f2, m2) = f_prepass_par(&bodies.coords(), &tree, 8);
         assert_eq!(f1, f2);
         assert_eq!(m1, m2);
     }

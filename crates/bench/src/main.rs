@@ -26,14 +26,15 @@ fn time_fmm(
     nthreads: usize,
     n_leaf: usize,
 ) -> f64 {
-    // Warmup.
+    // Warmup. Repeated evals reuse one workspace (steady-state stepping).
     let f = Fmm::new(parts, p, eps, n_leaf);
-    f.run_threaded(parts, nthreads);
+    let mut ws = fmm::fmm::FmmWorkspace::new();
+    f.run_threaded_into(parts, nthreads, &mut ws);
     // Best of 2 timed runs.
     let mut best = f64::INFINITY;
     for _ in 0..2 {
         let t0 = Instant::now();
-        f.run_threaded(parts, nthreads);
+        f.run_threaded_into(parts, nthreads, &mut ws);
         best = best.min(t0.elapsed().as_secs_f64());
     }
     best
@@ -143,7 +144,7 @@ fn p2p_bench(n: usize, nthreads: usize, n_leaf: usize) {
     for _ in 0..5 {
         let t0 = std::time::Instant::now();
         for _ in 0..20 {
-            fmm::p2p::p2p_self(&mut bodies, 0, big);
+            { let (c, mut a) = bodies.split_mut(); fmm::p2p::p2p_self(&c, &mut a, 0, big); }
         }
         best_b = best_b.min(t0.elapsed().as_secs_f64() / 20.0);
     }
@@ -170,7 +171,7 @@ fn p2p_bench(n: usize, nthreads: usize, n_leaf: usize) {
                 };
                 s.spawn(move || {
                     for _ in 0..20 {
-                        fmm::p2p::p2p_self(&mut v, 0, big);
+                        { let (c, mut a) = v.split_mut(); fmm::p2p::p2p_self(&c, &mut a, 0, big); }
                     }
                     std::mem::forget(v);
                 });
@@ -192,7 +193,7 @@ fn p2p_bench(n: usize, nthreads: usize, n_leaf: usize) {
         let t0 = std::time::Instant::now();
         for _ in 0..passes {
             for &(f, cnt) in &leaves {
-                fmm::p2p::p2p_self(&mut bodies, f, cnt);
+                { let (c, mut a) = bodies.split_mut(); fmm::p2p::p2p_self(&c, &mut a, f, cnt); }
             }
         }
         best = best.min(t0.elapsed().as_secs_f64() / passes as f64);
@@ -215,7 +216,7 @@ fn p2p_bench(n: usize, nthreads: usize, n_leaf: usize) {
                 s.spawn(move || {
                     for _ in 0..passes {
                         for &(f, cnt) in &ls {
-                            fmm::p2p::p2p_self(&mut v, f - *lo, cnt);
+                            { let (c, mut a) = v.split_mut(); fmm::p2p::p2p_self(&c, &mut a, f - *lo, cnt); }
                         }
                     }
                     std::mem::forget(v);
@@ -261,11 +262,11 @@ fn m2l_bench(n: usize, p: usize) {
     let ncells = tree.cells.len();
     let mut moments = vec![C::ZERO; ncells * d];
     let bodies = fmm::bodies::Bodies::from_parts(&parts, &tree.order);
-    fmm::moments::compute_moments(&bodies, &tree, p, &mut moments);
+    fmm::moments::compute_moments(&bodies.coords(), &tree, p, &mut moments);
     // Collect well-separated leaf pairs via the MAC (same accept as the walk).
     let pows = fmm::moments::multipole_power(&moments, ncells, p);
     let binom = fmm::moments::binomials(p);
-    let (_, fmin) = fmm::mac::f_prepass(&bodies, &tree);
+    let (_, fmin) = fmm::mac::f_prepass(&bodies.coords(), &tree);
     let mut pairs = Vec::new();
     'outer: for a in 0..ncells {
         if !tree.is_leaf(a) {
@@ -359,11 +360,11 @@ fn rot_sweep(n: usize) {
         let d = dim(p);
         let ncells = tree.cells.len();
         let mut moments = vec![C::ZERO; ncells * d];
-        fmm::moments::compute_moments(&bodies, &tree, p, &mut moments);
+        fmm::moments::compute_moments(&bodies.coords(), &tree, p, &mut moments);
         // Accepted leaf pairs via the MAC.
         let pows = fmm::moments::multipole_power(&moments, ncells, p);
         let binom = fmm::moments::binomials(p);
-        let (_, fmin) = fmm::mac::f_prepass(&bodies, &tree);
+        let (_, fmin) = fmm::mac::f_prepass(&bodies.coords(), &tree);
         let mut pairs = Vec::new();
         'outer: for a in 0..ncells {
             if !tree.is_leaf(a) {
@@ -587,34 +588,29 @@ fn profile(n: usize, p: usize, eps: f64, nthreads: usize, n_leaf: usize) {
         let ncells = tree.cells.len();
         if fast {
             let mut moments = fmm::harmonic::HalfExp::zeros(ncells, p);
-            fmm::moments::compute_moments_half_par(&bodies, &tree, p, &mut moments, nthreads);
+            fmm::moments::compute_moments_half_par(&bodies.coords(), &tree, p, &mut moments, nthreads);
             let t2 = Instant::now();
             let pows = fmm::moments::multipole_power_half(&moments, ncells, p);
             let binom = fmm::moments::binomials(p);
-            let (_, fmin) = fmm::mac::f_prepass_par(&bodies, &tree, nthreads);
+            let (_, fmin) = fmm::mac::f_prepass_par(&bodies.coords(), &tree, nthreads);
             let t3 = Instant::now();
             let mut locals = fmm::harmonic::HalfExp::zeros(ncells, p);
             let _ = fmm::walk::walk_counts();
-            fmm::walk::dual_walk_par_half(
-                &mut bodies,
-                &tree,
-                p,
-                eps,
-                &pows,
-                &binom,
-                &fmin,
-                &moments,
-                &mut locals,
-                nthreads,
-            );
+            {
+                let (c, mut a) = bodies.split_mut();
+                fmm::walk::dual_walk_par_half(&c, &mut a, &tree, p, eps, &pows, &binom, &fmin, &moments, &mut locals, nthreads);
+            }
             let t4 = Instant::now();
             fmm::translate::l2l_down_half_par(&tree, &mut locals.re, &mut locals.im, p, nthreads);
             let t5 = Instant::now();
             let mut pot = vec![0.0; n];
             let mut accel = vec![[0.0; 3]; n];
-            fmm::translate::l2p_scatter_half_par(
-                &tree, &bodies, &locals.re, &locals.im, p, &mut pot, &mut accel, nthreads,
-            );
+            {
+                let (c, a) = bodies.split_mut();
+                fmm::translate::l2p_scatter_half_par(
+                    &tree, &c, &a, &locals.re, &locals.im, p, &mut pot, &mut accel, nthreads,
+                );
+            }
             let t6 = Instant::now();
             if pass == 1 {
                 println!("profile N={n} p={p} eps={eps} nthreads={nthreads} n_leaf={n_leaf}: tree-build+clone {:.4}s, moments {:.4}s, prepass/mac {:.4}s, walk {:.4}s, l2l {:.4}s, l2p+scatter {:.4}s, total {:.4}s",
@@ -629,17 +625,17 @@ fn profile(n: usize, p: usize, eps: f64, nthreads: usize, n_leaf: usize) {
             let d = fmm::harmonic::dim(p);
             let mut moments = vec![fmm::harmonic::C::ZERO; ncells * d];
             if nthreads > 1 {
-                fmm::moments::compute_moments_par(&bodies, &tree, p, &mut moments, nthreads);
+                fmm::moments::compute_moments_par(&bodies.coords(), &tree, p, &mut moments, nthreads);
             } else {
-                fmm::moments::compute_moments(&bodies, &tree, p, &mut moments);
+                fmm::moments::compute_moments(&bodies.coords(), &tree, p, &mut moments);
             }
             let t2 = Instant::now();
             let pows = fmm::moments::multipole_power(&moments, ncells, p);
             let binom = fmm::moments::binomials(p);
             let (_, fmin) = if nthreads > 1 {
-                fmm::mac::f_prepass_par(&bodies, &tree, nthreads)
+                fmm::mac::f_prepass_par(&bodies.coords(), &tree, nthreads)
             } else {
-                fmm::mac::f_prepass(&bodies, &tree)
+                fmm::mac::f_prepass(&bodies.coords(), &tree)
             };
             let t3 = Instant::now();
             let mut locals = vec![fmm::harmonic::C::ZERO; ncells * d];
@@ -650,8 +646,10 @@ fn profile(n: usize, p: usize, eps: f64, nthreads: usize, n_leaf: usize) {
                 } else {
                     None
                 };
+                let (c, mut a) = bodies.split_mut();
                 fmm::walk::dual_walk(
-                    &mut bodies,
+                    &c,
+                    &mut a,
                     &tree,
                     p,
                     eps,
@@ -663,8 +661,10 @@ fn profile(n: usize, p: usize, eps: f64, nthreads: usize, n_leaf: usize) {
                     rot.as_mut(),
                 );
             } else {
+                let (c, mut a) = bodies.split_mut();
                 fmm::walk::dual_walk_par(
-                    &mut bodies,
+                    &c,
+                    &mut a,
                     &tree,
                     p,
                     eps,
@@ -685,12 +685,13 @@ fn profile(n: usize, p: usize, eps: f64, nthreads: usize, n_leaf: usize) {
             let t5 = Instant::now();
             let mut pot = vec![0.0; n];
             let mut accel = vec![[0.0; 3]; n];
+            let (c, a) = bodies.split_mut();
             if nthreads > 1 {
                 fmm::translate::l2p_scatter_par(
-                    &tree, &bodies, &locals, p, &mut pot, &mut accel, nthreads,
+                    &tree, &c, &a, &locals, p, &mut pot, &mut accel, nthreads,
                 );
             } else {
-                fmm::translate::l2p_scatter(&tree, &bodies, &locals, p, &mut pot, &mut accel);
+                fmm::translate::l2p_scatter(&tree, &c, &a, &locals, p, &mut pot, &mut accel);
             }
             let t6 = Instant::now();
             if pass == 1 {

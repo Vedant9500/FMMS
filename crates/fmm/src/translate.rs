@@ -399,7 +399,8 @@ pub fn l2p_into(
 /// L2P over all leaf particles + scatter slot results to particle-id order.
 pub fn l2p_scatter(
     tree: &Octree,
-    bodies: &crate::bodies::Bodies,
+    coords: &crate::bodies::BodyCoords,
+    accum: &crate::bodies::BodyAccumView,
     locals: &[C],
     p: usize,
     pot: &mut [f64],
@@ -417,17 +418,17 @@ pub fn l2p_scatter(
                 l2p_into(
                     tree,
                     c,
-                    [bodies.x[k], bodies.y[k], bodies.z[k]],
+                    [coords.x[k], coords.y[k], coords.z[k]],
                     locals,
                     p,
                     &mut p0,
                     &mut a,
                     &mut u,
                 );
-                pot[id] += bodies.pot[k] + p0;
-                accel[id][0] += bodies.ax[k] + a[0];
-                accel[id][1] += bodies.ay[k] + a[1];
-                accel[id][2] += bodies.az[k] + a[2];
+                pot[id] += accum.pot[k] + p0;
+                accel[id][0] += accum.ax[k] + a[0];
+                accel[id][1] += accum.ay[k] + a[1];
+                accel[id][2] += accum.az[k] + a[2];
             }
         }
     }
@@ -479,7 +480,8 @@ pub fn l2p_half_into(
 /// Half-size L2P over all leaf particles + scatter to particle-id order.
 pub fn l2p_scatter_half(
     tree: &Octree,
-    bodies: &crate::bodies::Bodies,
+    coords: &crate::bodies::BodyCoords,
+    accum: &crate::bodies::BodyAccumView,
     re: &[f64],
     im: &[f64],
     p: usize,
@@ -497,7 +499,7 @@ pub fn l2p_scatter_half(
                 l2p_half_into(
                     tree,
                     c,
-                    [bodies.x[k], bodies.y[k], bodies.z[k]],
+                    [coords.x[k], coords.y[k], coords.z[k]],
                     re,
                     im,
                     p,
@@ -505,10 +507,10 @@ pub fn l2p_scatter_half(
                     &mut a,
                     &mut u,
                 );
-                pot[id] += bodies.pot[k] + p0;
-                accel[id][0] += bodies.ax[k] + a[0];
-                accel[id][1] += bodies.ay[k] + a[1];
-                accel[id][2] += bodies.az[k] + a[2];
+                pot[id] += accum.pot[k] + p0;
+                accel[id][0] += accum.ax[k] + a[0];
+                accel[id][1] += accum.ay[k] + a[1];
+                accel[id][2] += accum.az[k] + a[2];
             }
         }
     }
@@ -517,7 +519,8 @@ pub fn l2p_scatter_half(
 /// Parallel half-size `l2p_scatter` over disjoint cell ranges.
 pub fn l2p_scatter_half_par(
     tree: &Octree,
-    bodies: &crate::bodies::Bodies,
+    coords: &crate::bodies::BodyCoords,
+    accum: &crate::bodies::BodyAccumView,
     re: &[f64],
     im: &[f64],
     p: usize,
@@ -552,7 +555,7 @@ pub fn l2p_scatter_half_par(
                         l2p_half_into(
                             tree,
                             c,
-                            [bodies.x[k], bodies.y[k], bodies.z[k]],
+                            [coords.x[k], coords.y[k], coords.z[k]],
                             re,
                             im,
                             p,
@@ -561,11 +564,11 @@ pub fn l2p_scatter_half_par(
                             &mut u,
                         );
                         unsafe {
-                            *pot_ptr.ptr().add(id) += bodies.pot[k] + p0;
+                            *pot_ptr.ptr().add(id) += accum.pot[k] + p0;
                             let ac = accel_ptr.ptr().add(id);
-                            (*ac)[0] += bodies.ax[k] + a[0];
-                            (*ac)[1] += bodies.ay[k] + a[1];
-                            (*ac)[2] += bodies.az[k] + a[2];
+                            (*ac)[0] += accum.ax[k] + a[0];
+                            (*ac)[1] += accum.ay[k] + a[1];
+                            (*ac)[2] += accum.az[k] + a[2];
                         }
                     }
                 }
@@ -644,7 +647,8 @@ pub fn m2l_one_half_scratch_at(
 /// invariant). Bit-identical to the serial pass.
 pub fn l2p_scatter_par(
     tree: &Octree,
-    bodies: &crate::bodies::Bodies,
+    coords: &crate::bodies::BodyCoords,
+    accum: &crate::bodies::BodyAccumView,
     locals: &[C],
     p: usize,
     pot: &mut [f64],
@@ -678,7 +682,7 @@ pub fn l2p_scatter_par(
                         l2p_into(
                             tree,
                             c,
-                            [bodies.x[k], bodies.y[k], bodies.z[k]],
+                            [coords.x[k], coords.y[k], coords.z[k]],
                             locals,
                             p,
                             &mut p0,
@@ -686,11 +690,11 @@ pub fn l2p_scatter_par(
                             &mut u,
                         );
                         unsafe {
-                            *pot_ptr.ptr().add(id) += bodies.pot[k] + p0;
+                            *pot_ptr.ptr().add(id) += accum.pot[k] + p0;
                             let ac = accel_ptr.ptr().add(id);
-                            (*ac)[0] += bodies.ax[k] + a[0];
-                            (*ac)[1] += bodies.ay[k] + a[1];
-                            (*ac)[2] += bodies.az[k] + a[2];
+                            (*ac)[0] += accum.ax[k] + a[0];
+                            (*ac)[1] += accum.ay[k] + a[1];
+                            (*ac)[2] += accum.az[k] + a[2];
                         }
                     }
                 }
@@ -715,15 +719,16 @@ mod tests {
         let n = parts.len();
         let bodies = Bodies::from_parts(&parts, &tree.order);
         let mut moments = vec![C::ZERO; ncells * d];
-        crate::moments::compute_moments(&bodies, &tree, p, &mut moments);
+        crate::moments::compute_moments(&bodies.coords(), &tree, p, &mut moments);
         let pows = crate::moments::multipole_power(&moments, ncells, p);
         let binom = crate::moments::binomials(p);
-        let (_, fmin) = crate::mac::f_prepass(&bodies, &tree);
+        let (_, fmin) = crate::mac::f_prepass(&bodies.coords(), &tree);
         let mut bw = bodies.clone();
         let mut l0 = vec![C::ZERO; ncells * d];
-        crate::walk::dual_walk(
-            &mut bw, &tree, p, eps, &pows, &binom, &fmin, &moments, &mut l0, None,
-        );
+        {
+            let (c, mut a) = bw.split_mut();
+            crate::walk::dual_walk(&c, &mut a, &tree, p, eps, &pows, &binom, &fmin, &moments, &mut l0, None);
+        }
 
         let mut l1 = l0.clone();
         l2l_down(&tree, &mut l1, p);
@@ -733,8 +738,8 @@ mod tests {
 
         let (mut pot1, mut acc1) = (vec![0.0; n], vec![[0.0; 3]; n]);
         let (mut pot2, mut acc2) = (vec![0.0; n], vec![[0.0; 3]; n]);
-        l2p_scatter(&tree, &bw, &l1, p, &mut pot1, &mut acc1);
-        l2p_scatter_par(&tree, &bw, &l1, p, &mut pot2, &mut acc2, 8);
+        { let (c, a) = bw.split_mut(); l2p_scatter(&tree, &c, &a, &l1, p, &mut pot1, &mut acc1); }
+        { let (c, a) = bw.split_mut(); l2p_scatter_par(&tree, &c, &a, &l1, p, &mut pot2, &mut acc2, 8); }
         assert_eq!(pot1, pot2);
         assert_eq!(acc1, acc2);
     }
@@ -749,9 +754,9 @@ mod tests {
         let ncells = tree.cells.len();
         let d = dim(p);
         let mut full = vec![C::ZERO; ncells * d];
-        crate::moments::compute_moments(&bodies, &tree, p, &mut full);
+        crate::moments::compute_moments(&bodies.coords(), &tree, p, &mut full);
         let mut half = HalfExp::zeros(ncells, p);
-        crate::moments::compute_moments_half(&bodies, &tree, p, &mut half);
+        crate::moments::compute_moments_half(&bodies.coords(), &tree, p, &mut half);
 
         let b = (1..ncells)
             .find(|&c| tree.is_leaf(c) && tree.cells[c].count > 0 && c != 0)
@@ -788,24 +793,16 @@ mod tests {
         let n = parts.len();
         let bodies = Bodies::from_parts(&parts, &tree.order);
         let mut moments = vec![C::ZERO; ncells * d];
-        crate::moments::compute_moments(&bodies, &tree, p, &mut moments);
+        crate::moments::compute_moments(&bodies.coords(), &tree, p, &mut moments);
         let pows = crate::moments::multipole_power(&moments, ncells, p);
         let binom = crate::moments::binomials(p);
-        let (_, fmin) = crate::mac::f_prepass(&bodies, &tree);
+        let (_, fmin) = crate::mac::f_prepass(&bodies.coords(), &tree);
         let mut bw = bodies.clone();
         let mut locals = vec![C::ZERO; ncells * d];
-        crate::walk::dual_walk(
-            &mut bw,
-            &tree,
-            p,
-            eps,
-            &pows,
-            &binom,
-            &fmin,
-            &moments,
-            &mut locals,
-            None,
-        );
+        {
+            let (c, mut a) = bw.split_mut();
+            crate::walk::dual_walk(&c, &mut a, &tree, p, eps, &pows, &binom, &fmin, &moments, &mut locals, None);
+        }
 
         let dh = crate::harmonic::dim_half(p);
         let mut hre = vec![0.0; ncells * dh];
@@ -838,8 +835,8 @@ mod tests {
 
         let (mut p1, mut a1) = (vec![0.0; n], vec![[0.0; 3]; n]);
         let (mut p2, mut a2) = (vec![0.0; n], vec![[0.0; 3]; n]);
-        l2p_scatter(&tree, &bw, &lf, p, &mut p1, &mut a1);
-        l2p_scatter_half(&tree, &bw, &lh.re, &lh.im, p, &mut p2, &mut a2);
+        { let (c, a) = bw.split_mut(); l2p_scatter(&tree, &c, &a, &lf, p, &mut p1, &mut a1); }
+        { let (c, a) = bw.split_mut(); l2p_scatter_half(&tree, &c, &a, &lh.re, &lh.im, p, &mut p2, &mut a2); }
         for i in 0..n {
             let tp = 1e-10 * (1.0 + p1[i].abs() + p2[i].abs());
             assert!((p1[i] - p2[i]).abs() < tp, "pot[{i}]");

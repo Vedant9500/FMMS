@@ -1,5 +1,41 @@
 # TODO — remaining Phase-1 gates + session log
 
+## Session log — 2026-12-06: memory_fix Stage 2 (zero-churn workspace, Bodies split, padded stacks, fused accept_mutual)
+
+All four Stage-2 items landed (skipped when Stages 1/3/4 were done):
+
+- `need_p2p: bool` on `record_pairs_par(_split)`: CPU walks pass `false`
+  (no `rec_p2p` pushes/merge); GPU path (`gpufmm`) and probes pass `true`.
+- `Bodies` split into read-only `BodyCoords` slice view + owned
+  `BodyAccum` (+ `BodyAccumView` kernel-facing mut view). Kernels
+  (moments/mac/p2p/l2p/walk) take the split views; `Bodies` remains the
+  owning container so external callers keep working. Record-phase workers
+  now allocate `BodyAccum::zeros(n)` instead of cloning all 8 arrays
+  (512 MB of memcpy/step at 8T, N=1e6).
+- Persistent `FmmWorkspace` + `run_threaded_into`: `run`/`run_threaded`
+  delegate with a fresh workspace; energy_gate and bench `time_fmm` hold
+  one across steps/runs. Explicit zeroing of moments/locals/accum/`f`/
+  outputs each run (new `_into` variants for `f_prepass*` and
+  `multipole_power*`, `HalfExp::reset`). New test
+  `workspace_reuse_matches_fresh_runs` (serial + threaded + p>=ROT_P,
+  varying N); proven non-vacuous by disabling `HalfExp::reset` fills
+  (scaled_diff 7e11) then restoring. Pair lists/scratch inside the walk
+  stay per-call (shared `RecordedSplit` API with the GPU consumer).
+- `#[repr(align(64))]` `WorkerSlot`/`PaddedStack`; `Cell` passed by
+  reference in `process_pair`; new fused `accept_mutual` (geometry once,
+  both asymmetric checks + short-circuits kept; equivalence unit test
+  over all cell pairs at 3 eps values).
+
+Measured (N=1e6 p=8 eps=1e-5 n_leaf=128, 8T): energy gate 60 steps
+1.35-1.37 -> 1.23-1.24 s/step (~9%), drift/momentum identical at printed
+precision (4.965e-6 / 4.503e-15); profile total 1.15-1.18 -> 1.08-1.14 s
+(median pair counts unchanged: pops 5,793,749, M2L 4,098,251).
+Record phase is noisy on this box (383-811 ms across repeats).
+47 fmm unit + integration (incl. energy smoke) green, exit gate
+rms 4.88e-5 @n_leaf=32, 58 visual green, experiments crate compiles,
+release build zero warnings.
+
+
 ## Session log — 2026-12-02: memory_fix Stage 4 (half-size harmonics + dst-CSR + 8-source AVX-512 M2L)
 
 Threaded runs with `p < ROT_P` now use a new fast path: cell-major SoA

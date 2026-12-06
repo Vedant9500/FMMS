@@ -110,7 +110,7 @@ fn m2l_bench(device: &wgpu::Device, queue: &wgpu::Queue, npairs: usize) {
     let bodies = fmm::bodies::Bodies::from_parts(&parts, &tree.order);
     let ncells = tree.cells.len();
     let mut moments = vec![fmm::harmonic::C::ZERO; ncells * d];
-    fmm::moments::compute_moments(&bodies, &tree, p, &mut moments);
+    fmm::moments::compute_moments(&bodies.coords(), &tree, p, &mut moments);
     println!("m2l: ncells={ncells} dim={d}");
 
     let mut rng = fmm::models::Rng::new(7);
@@ -292,14 +292,14 @@ fn m2lacc_bench(device: &wgpu::Device, queue: &wgpu::Queue) {
     let bodies = fmm::bodies::Bodies::from_parts(&parts, &tree.order);
     let ncells = tree.cells.len();
     let mut moments = vec![C::ZERO; ncells * d];
-    fmm::moments::compute_moments(&bodies, &tree, p, &mut moments);
+    fmm::moments::compute_moments(&bodies.coords(), &tree, p, &mut moments);
     let pows = fmm::moments::multipole_power(&moments, ncells, p);
     let binom = fmm::moments::binomials(p);
-    let (_, fmin) = fmm::mac::f_prepass_par(&bodies, &tree, nt);
+    let (_, fmin) = fmm::mac::f_prepass_par(&bodies.coords(), &tree, nt);
 
     let t = std::time::Instant::now();
     let rec =
-        fmm::walk::record_pairs_par(&bodies, &tree, p, 1e-2, &pows, &binom, &fmin, &moments, nt);
+        fmm::walk::record_pairs_par(&bodies.coords(), &tree, p, 1e-2, &pows, &binom, &fmin, &moments, nt, true);
     let record_ms = t.elapsed().as_secs_f64() * 1000.0;
     println!("record: {} pairs in {record_ms:.1} ms", rec.pairs.len());
 
@@ -367,8 +367,10 @@ fn m2lacc_bench(device: &wgpu::Device, queue: &wgpu::Queue) {
     let mut b2 = bodies.clone();
     let mut locals_b = vec![C::ZERO; ncells * d];
     let t = std::time::Instant::now();
+    let (c2, mut a2) = b2.split_mut();
     fmm::walk::dual_walk_par(
-        &mut b2,
+        &c2,
+        &mut a2,
         &tree,
         p,
         1e-2,
@@ -599,15 +601,15 @@ fn gpufull_bench(
     // Traversal: M2L pairs + P2P leaf pairs.
     let moments_cpu = {
         let mut m = vec![C::ZERO; ncells * d];
-        fmm::moments::compute_moments(&bodies, &tree, p, &mut m);
+        fmm::moments::compute_moments(&bodies.coords(), &tree, p, &mut m);
         m
     };
     let pows = fmm::moments::multipole_power(&moments_cpu, ncells, p);
     let binom = fmm::moments::binomials(p);
-    let (_, fmin) = fmm::mac::f_prepass_par(&bodies, &tree, nt);
+    let (_, fmin) = fmm::mac::f_prepass_par(&bodies.coords(), &tree, nt);
     let t = std::time::Instant::now();
     let rec = fmm::walk::record_pairs_par(
-        &bodies,
+        &bodies.coords(),
         &tree,
         p,
         eps,
@@ -616,6 +618,7 @@ fn gpufull_bench(
         &fmin,
         &moments_cpu,
         nt,
+        true,
     );
     let record_ms = t.elapsed().as_secs_f64() * 1000.0;
 

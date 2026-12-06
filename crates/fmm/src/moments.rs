@@ -28,7 +28,7 @@ pub fn binomials(p: usize) -> Vec<f64> {
 
 /// P2M for one leaf cell into `moments` (scratch Υ table, no allocation).
 fn p2m_cell(
-    bodies: &crate::bodies::Bodies,
+    bodies: &crate::bodies::BodyCoords,
     tree: &Octree,
     c: usize,
     p: usize,
@@ -93,7 +93,7 @@ fn m2m_cell(tree: &Octree, c: usize, p: usize, moments: &mut [C], u: &mut [C]) {
 ///
 /// `moments` is a flat array of `cells.len() * dim` complex coefficients.
 /// Upward pass: leaves are built by P2M, internal cells by M2M from children.
-pub fn compute_moments(bodies: &crate::bodies::Bodies, tree: &Octree, p: usize, moments: &mut [C]) {
+pub fn compute_moments(bodies: &crate::bodies::BodyCoords, tree: &Octree, p: usize, moments: &mut [C]) {
     let dim = crate::harmonic::dim(p);
     let ncells = tree.cells.len();
     assert_eq!(moments.len(), ncells * dim);
@@ -112,7 +112,7 @@ pub fn compute_moments(bodies: &crate::bodies::Bodies, tree: &Octree, p: usize, 
 /// Bit-identical to the serial pass — per-cell arithmetic and child order are
 /// unchanged; parallelism only reorders cells within a level.
 pub fn compute_moments_par(
-    bodies: &crate::bodies::Bodies,
+    bodies: &crate::bodies::BodyCoords,
     tree: &Octree,
     p: usize,
     moments: &mut [C],
@@ -148,9 +148,17 @@ pub fn compute_moments_par(
 /// Multipole power P_n for every cell (eq 12). Returns flat array of
 /// `cells.len() * (p+1)` values P_n (already square-rooted).
 pub fn multipole_power(moments: &[C], ncells: usize, p: usize) -> Vec<f64> {
+    let mut pp = Vec::new();
+    multipole_power_into(moments, ncells, p, &mut pp);
+    pp
+}
+
+/// Buffer-reusing `multipole_power` (workspace path); assigns every entry.
+pub fn multipole_power_into(moments: &[C], ncells: usize, p: usize, pp: &mut Vec<f64>) {
     let dim = crate::harmonic::dim(p);
     let fact = factorials(p);
-    let mut pp = vec![0.0; ncells * (p + 1)];
+    pp.clear();
+    pp.resize(ncells * (p + 1), 0.0);
     for c in 0..ncells {
         let off = c * dim;
         for n in 0..=p {
@@ -164,12 +172,11 @@ pub fn multipole_power(moments: &[C], ncells: usize, p: usize) -> Vec<f64> {
             pp[c * (p + 1) + n] = s.sqrt();
         }
     }
-    pp
 }
 
 /// Half-size P2M for one leaf cell (`m ≥ 0` coefficients only).
 fn p2m_cell_half(
-    bodies: &crate::bodies::Bodies,
+    bodies: &crate::bodies::BodyCoords,
     tree: &Octree,
     c: usize,
     p: usize,
@@ -242,7 +249,7 @@ fn m2m_cell_half(tree: &Octree, c: usize, p: usize, re: &mut [f64], im: &mut [f6
 
 /// Compute half-size multipoles for every cell (`m ≥ 0` only).
 pub fn compute_moments_half(
-    bodies: &crate::bodies::Bodies,
+    bodies: &crate::bodies::BodyCoords,
     tree: &Octree,
     p: usize,
     exp: &mut crate::harmonic::HalfExp,
@@ -264,7 +271,7 @@ pub fn compute_moments_half(
 
 /// Level-sweep parallel `compute_moments_half`; same order as the serial pass.
 pub fn compute_moments_half_par(
-    bodies: &crate::bodies::Bodies,
+    bodies: &crate::bodies::BodyCoords,
     tree: &Octree,
     p: usize,
     exp: &mut crate::harmonic::HalfExp,
@@ -303,9 +310,22 @@ pub fn compute_moments_half_par(
 
 /// Half-size multipole power; m > 0 occurs in ± pairs with equal |M|.
 pub fn multipole_power_half(exp: &crate::harmonic::HalfExp, ncells: usize, p: usize) -> Vec<f64> {
+    let mut pp = Vec::new();
+    multipole_power_half_into(exp, ncells, p, &mut pp);
+    pp
+}
+
+/// Buffer-reusing `multipole_power_half` (workspace path); assigns every entry.
+pub fn multipole_power_half_into(
+    exp: &crate::harmonic::HalfExp,
+    ncells: usize,
+    p: usize,
+    pp: &mut Vec<f64>,
+) {
     let dh = crate::harmonic::dim_half(p);
     let fact = factorials(p);
-    let mut pp = vec![0.0; ncells * (p + 1)];
+    pp.clear();
+    pp.resize(ncells * (p + 1), 0.0);
     for c in 0..ncells {
         let off = c * dh;
         for n in 0..=p {
@@ -320,7 +340,6 @@ pub fn multipole_power_half(exp: &crate::harmonic::HalfExp, ncells: usize, p: us
             pp[c * (p + 1) + n] = s.sqrt();
         }
     }
-    pp
 }
 
 #[cfg(test)]
@@ -336,9 +355,9 @@ mod tests {
         let dim = crate::harmonic::dim(p);
         let bodies = crate::bodies::Bodies::from_parts(&parts, &tree.order);
         let mut m1 = vec![C::ZERO; tree.cells.len() * dim];
-        compute_moments(&bodies, &tree, p, &mut m1);
+        compute_moments(&bodies.coords(), &tree, p, &mut m1);
         let mut m2 = vec![C::ZERO; tree.cells.len() * dim];
-        compute_moments_par(&bodies, &tree, p, &mut m2, 8);
+        compute_moments_par(&bodies.coords(), &tree, p, &mut m2, 8);
         assert_eq!(m1, m2);
     }
 
@@ -358,7 +377,7 @@ mod tests {
         let dim = crate::harmonic::dim(2);
         let mut moments = vec![C::ZERO; tree.cells.len() * dim];
         let bodies = crate::bodies::Bodies::from_parts(&parts, &tree.order);
-        compute_moments(&bodies, &tree, 2, &mut moments);
+        compute_moments(&bodies.coords(), &tree, 2, &mut moments);
         // Root cell is index 0 with all mass.
         let m00 = moments[idx(0, 0)];
         assert!((m00.re - 5.0).abs() < 1e-12);
@@ -388,9 +407,9 @@ mod tests {
         let ncells = tree.cells.len();
         let d = crate::harmonic::dim(p);
         let mut full = vec![C::ZERO; ncells * d];
-        compute_moments(&bodies, &tree, p, &mut full);
+        compute_moments(&bodies.coords(), &tree, p, &mut full);
         let mut half = HalfExp::zeros(ncells, p);
-        compute_moments_half(&bodies, &tree, p, &mut half);
+        compute_moments_half(&bodies.coords(), &tree, p, &mut half);
         for c in 0..ncells {
             for n in 0..=p {
                 for m in 0..=n {
@@ -404,7 +423,7 @@ mod tests {
             }
         }
         let mut par = HalfExp::zeros(ncells, p);
-        compute_moments_half_par(&bodies, &tree, p, &mut par, 8);
+        compute_moments_half_par(&bodies.coords(), &tree, p, &mut par, 8);
         assert_eq!(half.re, par.re);
         assert_eq!(half.im, par.im);
         let pf = multipole_power(&full, ncells, p);

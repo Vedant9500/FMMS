@@ -562,10 +562,10 @@ fn pipeline(parts: &[Particle], tree: &Octree, p: usize) -> Pipeline {
     let ncells = tree.cells.len();
     let bodies = fmm::bodies::Bodies::from_parts(parts, &tree.order);
     let mut moments = vec![C::ZERO; ncells * dim(p)];
-    fmm::moments::compute_moments(&bodies, tree, p, &mut moments);
+    fmm::moments::compute_moments(&bodies.coords(), tree, p, &mut moments);
     let pows = fmm::moments::multipole_power(&moments, ncells, p);
     let binom = fmm::moments::binomials(p);
-    let (_, fmin) = fmm::mac::f_prepass(&bodies, tree);
+    let (_, fmin) = fmm::mac::f_prepass(&bodies.coords(), tree);
     Pipeline {
         bodies,
         moments,
@@ -668,7 +668,7 @@ pub fn walk_coverage(
 ) -> (InteractionGraph, WalkCoverage) {
     let pipe = pipeline(parts, tree, p);
     let rec = fmm::walk::record_pairs_par(
-        &pipe.bodies,
+        &pipe.bodies.coords(),
         tree,
         p,
         eps,
@@ -677,6 +677,7 @@ pub fn walk_coverage(
         &pipe.fmin,
         &pipe.moments,
         1,
+        true,
     );
     let g = build_graph(parts, tree, p, eps);
     let mut same_level = 0;

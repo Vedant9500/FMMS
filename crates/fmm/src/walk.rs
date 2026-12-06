@@ -18,7 +18,7 @@
 //! reassociation rounding.
 
 use crate::harmonic::C;
-use crate::mac::accept;
+use crate::mac::accept_mutual;
 use crate::rotation::RotCtx;
 use crate::translate::{m2l_mutual_scratch, M2lScratch};
 use crate::tree::Octree;
@@ -92,7 +92,7 @@ impl Counters {
 /// replays them). The evaluated pair set is identical either way.
 #[inline]
 fn process_pair(
-    bodies: &mut crate::bodies::Bodies,
+    coords: &crate::bodies::BodyCoords, accum: &mut crate::bodies::BodyAccumView,
     tree: &Octree,
     p: usize,
     eps: f64,
@@ -112,8 +112,8 @@ fn process_pair(
 ) {
     let mut rot = rot;
     cnt.pop += 1;
-    let ca = tree.cells[a];
-    let cb = tree.cells[b];
+    let ca = &tree.cells[a];
+    let cb = &tree.cells[b];
     if a == b {
         if tree.is_leaf(a) {
             // P2P within the leaf.
@@ -121,7 +121,7 @@ fn process_pair(
             if let Some(rp) = record_p2p {
                 rp.push((a as u32, a as u32));
             }
-            crate::p2p::p2p_self(bodies, ca.first, ca.count);
+            crate::p2p::p2p_self(coords, accum, ca.first, ca.count);
         } else {
             // All pairs of daughters including (i,i).
             for i in 0..8 {
@@ -135,9 +135,7 @@ fn process_pair(
                 }
             }
         }
-    } else if accept(a, b, &tree.cells, pows, binom, p, eps, fmin)
-        && accept(b, a, &tree.cells, pows, binom, p, eps, fmin)
-    {
+    } else if accept_mutual(a, b, &tree.cells, pows, binom, p, eps, fmin) {
         cnt.accept += 1;
         cnt.m2l += 1;
         cnt.m2l_ops += 1;
@@ -157,7 +155,7 @@ fn process_pair(
         if let Some(rp) = record_p2p {
             rp.push((a as u32, b as u32));
         }
-        crate::p2p::p2p_pair(bodies, ca.first, ca.count, cb.first, cb.count);
+        crate::p2p::p2p_pair(coords, accum, ca.first, ca.count, cb.first, cb.count);
     } else if tree.is_leaf(a) {
         // Split the larger (non-leaf) cell b.
         for j in 0..8 {
@@ -193,7 +191,7 @@ fn process_pair(
 /// walk body (and the reference for the parallel walk's pair decomposition).
 #[inline]
 fn process_stack(
-    bodies: &mut crate::bodies::Bodies,
+    coords: &crate::bodies::BodyCoords, accum: &mut crate::bodies::BodyAccumView,
     tree: &Octree,
     p: usize,
     eps: f64,
@@ -210,7 +208,8 @@ fn process_stack(
     let mut scratch = M2lScratch::new(p);
     while let Some((a, b)) = stack.pop() {
         process_pair(
-            bodies,
+            coords,
+            accum,
             tree,
             p,
             eps,
@@ -236,7 +235,7 @@ fn process_stack(
 /// `bodies` in place (near-field P2P). The far-field potential is added
 /// later by L2L + L2P.
 pub fn dual_walk(
-    bodies: &mut crate::bodies::Bodies,
+    coords: &crate::bodies::BodyCoords, accum: &mut crate::bodies::BodyAccumView,
     tree: &Octree,
     p: usize,
     eps: f64,
@@ -250,7 +249,7 @@ pub fn dual_walk(
     let mut stack: Vec<(usize, usize)> = Vec::with_capacity(1024);
     stack.push((0, 0));
     process_stack(
-        bodies, tree, p, eps, pows, binom, fmin, moments, locals, rot, &mut stack,
+        coords, accum, tree, p, eps, pows, binom, fmin, moments, locals, rot, &mut stack,
     );
 }
 
@@ -334,21 +333,34 @@ fn partition_pairs(pairs: &mut [(u32, u32)], ncells: usize, nbuckets: usize) -> 
 pub struct Recorded {
     pub pairs: Vec<(u32, u32)>,
     pub p2p: Vec<(u32, u32)>,
-    pub tbodies: Vec<crate::bodies::Bodies>,
+    pub tbodies: Vec<crate::bodies::BodyAccum>,
     pub record_ms: u64,
     pub merge_ms: u64,
 }
+
+/// Per-thread worker slot, cache-line padded so adjacent threads' mutable
+/// headers never share a 64 B line (false sharing).
+#[repr(align(64))]
+struct WorkerSlot {
+    pairs: Vec<(u32, u32)>,
+    p2p: Vec<(u32, u32)>,
+    accum: crate::bodies::BodyAccum,
+}
+
+/// Per-thread work stack, cache-line padded (see `WorkerSlot`).
+#[repr(align(64))]
+struct PaddedStack(std::sync::Mutex<Vec<(usize, usize)>>);
 
 /// Per-worker recorded pair lists (not merged), for the dst-CSR replay.
 pub struct RecordedSplit {
     pub pair_lists: Vec<Vec<(u32, u32)>>,
     pub p2p: Vec<(u32, u32)>,
-    pub tbodies: Vec<crate::bodies::Bodies>,
+    pub tbodies: Vec<crate::bodies::BodyAccum>,
     pub record_ms: u64,
 }
 
 pub fn record_pairs_par_split(
-    bodies: &crate::bodies::Bodies,
+    coords: &crate::bodies::BodyCoords,
     tree: &Octree,
     p: usize,
     eps: f64,
@@ -357,23 +369,21 @@ pub fn record_pairs_par_split(
     fmin: &[f64],
     moments: &[C],
     nthreads: usize,
+    need_p2p: bool,
 ) -> RecordedSplit {
     let t_start = std::time::Instant::now();
-    let mut workers: Vec<(Vec<(u32, u32)>, Vec<(u32, u32)>, crate::bodies::Bodies)> = (0..nthreads)
-        .map(|_| {
-            let mut tb = bodies.clone();
-            tb.ax.iter_mut().for_each(|v| *v = 0.0);
-            tb.ay.iter_mut().for_each(|v| *v = 0.0);
-            tb.az.iter_mut().for_each(|v| *v = 0.0);
-            tb.pot.iter_mut().for_each(|v| *v = 0.0);
-            (Vec::new(), Vec::new(), tb)
+    let mut workers: Vec<WorkerSlot> = (0..nthreads)
+        .map(|_| WorkerSlot {
+            pairs: Vec::new(),
+            p2p: Vec::new(),
+            accum: crate::bodies::BodyAccum::zeros(coords.len()),
         })
         .collect();
 
-    let stacks: Vec<std::sync::Mutex<Vec<(usize, usize)>>> = (0..nthreads)
-        .map(|_| std::sync::Mutex::new(Vec::new()))
+    let stacks: Vec<PaddedStack> = (0..nthreads)
+        .map(|_| PaddedStack(std::sync::Mutex::new(Vec::new())))
         .collect();
-    stacks[0].lock().unwrap().push((0, 0));
+    stacks[0].0.lock().unwrap().push((0, 0));
     let left = AtomicUsize::new(1);
     let park = std::sync::Mutex::new(());
     let cv = std::sync::Condvar::new();
@@ -384,7 +394,7 @@ pub fn record_pairs_par_split(
         let park = &park;
         let cv = &cv;
         for (i, slot) in workers.iter_mut().enumerate() {
-            let (rec, rec_p2p, tb) = (&mut slot.0, &mut slot.1, &mut slot.2);
+            let (rec, rec_p2p, tb) = (&mut slot.pairs, &mut slot.p2p, &mut slot.accum);
             s.spawn(move || {
                 let mut batch: Vec<(usize, usize)> = Vec::with_capacity(BATCH);
                 let mut pending: Vec<(usize, usize)> = Vec::with_capacity(BATCH * 8);
@@ -394,7 +404,7 @@ pub fn record_pairs_par_split(
                 loop {
                     batch.clear();
                     {
-                        let mut g = stacks[i].lock().unwrap();
+                        let mut g = stacks[i].0.lock().unwrap();
                         let take = g.len().min(BATCH);
                         if take > 0 {
                             let total = g.len();
@@ -407,7 +417,7 @@ pub fn record_pairs_par_split(
                             if v == i {
                                 continue;
                             }
-                            let mut g = stacks[v].lock().unwrap();
+                            let mut g = stacks[v].0.lock().unwrap();
                             let n = g.len();
                             if n > 1 {
                                 batch.extend(g.split_off(n - n / 2));
@@ -431,9 +441,11 @@ pub fn record_pairs_par_split(
                     }
 
                     pending.clear();
+                    let mut aview = tb.view();
                     for &(a, b) in batch.iter() {
                         process_pair(
-                            tb,
+                            coords,
+                            &mut aview,
                             tree,
                             p,
                             eps,
@@ -444,7 +456,7 @@ pub fn record_pairs_par_split(
                             &mut nolocals,
                             None,
                             Some(rec),
-                            Some(rec_p2p),
+                            if need_p2p { Some(rec_p2p) } else { None },
                             a,
                             b,
                             &mut pending,
@@ -455,7 +467,7 @@ pub fn record_pairs_par_split(
 
                     let k = pending.len();
                     let s = batch.len();
-                    let mut g = stacks[i].lock().unwrap();
+                    let mut g = stacks[i].0.lock().unwrap();
                     let was_empty = g.is_empty();
                     g.append(&mut pending);
                     let old = left.fetch_sub(s, Ordering::Relaxed);
@@ -472,14 +484,15 @@ pub fn record_pairs_par_split(
     });
 
     let t_record = t_start.elapsed().as_millis() as u64;
-    let np2p: usize = workers.iter().map(|(_, r, _)| r.len()).sum();
+    let np2p: usize = workers.iter().map(|w| w.p2p.len()).sum();
     let mut p2p: Vec<(u32, u32)> = Vec::with_capacity(np2p);
     let mut pair_lists: Vec<Vec<(u32, u32)>> = Vec::with_capacity(workers.len());
-    for (r, rp, _) in &mut workers {
-        pair_lists.push(std::mem::take(r));
-        p2p.append(rp);
+    for w in &mut workers {
+        pair_lists.push(std::mem::take(&mut w.pairs));
+        p2p.append(&mut w.p2p);
     }
-    let tbodies: Vec<crate::bodies::Bodies> = workers.into_iter().map(|(_, _, tb)| tb).collect();
+    let tbodies: Vec<crate::bodies::BodyAccum> =
+        workers.into_iter().map(|w| w.accum).collect();
     T_RECORD_MS.store(t_record, Ordering::Relaxed);
     T_MERGE_MS.store(0, Ordering::Relaxed);
     RecordedSplit {
@@ -491,7 +504,7 @@ pub fn record_pairs_par_split(
 }
 
 pub fn record_pairs_par(
-    bodies: &crate::bodies::Bodies,
+    coords: &crate::bodies::BodyCoords,
     tree: &Octree,
     p: usize,
     eps: f64,
@@ -500,9 +513,12 @@ pub fn record_pairs_par(
     fmin: &[f64],
     moments: &[C],
     nthreads: usize,
+    need_p2p: bool,
 ) -> Recorded {
     let t_start = std::time::Instant::now();
-    let split = record_pairs_par_split(bodies, tree, p, eps, pows, binom, fmin, moments, nthreads);
+    let split = record_pairs_par_split(
+        coords, tree, p, eps, pows, binom, fmin, moments, nthreads, need_p2p,
+    );
     let npairs: usize = split.pair_lists.iter().map(|l| l.len()).sum();
     let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(npairs);
     for l in split.pair_lists {
@@ -564,7 +580,7 @@ pub fn build_dst_csr(lists: &[Vec<(u32, u32)>], ncells: usize) -> DstCsr {
 }
 
 pub fn dual_walk_par(
-    bodies: &mut crate::bodies::Bodies,
+    coords: &crate::bodies::BodyCoords, accum: &mut crate::bodies::BodyAccumView,
     tree: &Octree,
     p: usize,
     eps: f64,
@@ -577,12 +593,12 @@ pub fn dual_walk_par(
 ) {
     let d = crate::harmonic::dim(p);
     let ncells = tree.cells.len();
-    let n = bodies.x.len();
+    let n = coords.len();
     let use_rot = p >= crate::rotation::ROT_P;
     let t_start = std::time::Instant::now();
 
     // Phase 1: walk + record; P2P into private bodies copies.
-    let rec = record_pairs_par(bodies, tree, p, eps, pows, binom, fmin, moments, nthreads);
+    let rec = record_pairs_par(coords, tree, p, eps, pows, binom, fmin, moments, nthreads, false);
     let (t_record, t_merge) = (rec.record_ms, rec.merge_ms);
     let mut pairs = rec.pairs;
     let workers = rec.tbodies;
@@ -665,10 +681,10 @@ pub fn dual_walk_par(
     }
     {
         let chunk = n.div_ceil(nthreads.max(1));
-        let bax = crate::SendPtr(bodies.ax.as_mut_ptr());
-        let bay = crate::SendPtr(bodies.ay.as_mut_ptr());
-        let baz = crate::SendPtr(bodies.az.as_mut_ptr());
-        let bpot = crate::SendPtr(bodies.pot.as_mut_ptr());
+        let bax = crate::SendPtr(accum.ax.as_mut_ptr());
+        let bay = crate::SendPtr(accum.ay.as_mut_ptr());
+        let baz = crate::SendPtr(accum.az.as_mut_ptr());
+        let bpot = crate::SendPtr(accum.pot.as_mut_ptr());
         let workers = &workers;
         std::thread::scope(|s| {
             for k0 in (0..n).step_by(chunk.max(1)) {
@@ -701,7 +717,7 @@ pub fn dual_walk_par(
 /// one-sided M2L directly into disjoint shared `locals` rows. `locals` must
 /// be zeroed by the caller.
 pub fn dual_walk_par_half(
-    bodies: &mut crate::bodies::Bodies,
+    coords: &crate::bodies::BodyCoords, accum: &mut crate::bodies::BodyAccumView,
     tree: &Octree,
     p: usize,
     eps: f64,
@@ -714,10 +730,10 @@ pub fn dual_walk_par_half(
 ) {
     let dh = crate::harmonic::dim_half(p);
     let ncells = tree.cells.len();
-    let n = bodies.x.len();
+    let n = coords.len();
     let t_start = std::time::Instant::now();
 
-    let split = record_pairs_par_split(bodies, tree, p, eps, pows, binom, fmin, &[], nthreads);
+    let split = record_pairs_par_split(coords, tree, p, eps, pows, binom, fmin, &[], nthreads, false);
     let t_record = split.record_ms;
     let workers = split.tbodies;
     let csr = build_dst_csr(&split.pair_lists, ncells);
@@ -783,10 +799,10 @@ pub fn dual_walk_par_half(
 
     {
         let chunk = n.div_ceil(nthreads.max(1));
-        let bax = crate::SendPtr(bodies.ax.as_mut_ptr());
-        let bay = crate::SendPtr(bodies.ay.as_mut_ptr());
-        let baz = crate::SendPtr(bodies.az.as_mut_ptr());
-        let bpot = crate::SendPtr(bodies.pot.as_mut_ptr());
+        let bax = crate::SendPtr(accum.ax.as_mut_ptr());
+        let bay = crate::SendPtr(accum.ay.as_mut_ptr());
+        let baz = crate::SendPtr(accum.az.as_mut_ptr());
+        let bpot = crate::SendPtr(accum.pot.as_mut_ptr());
         let workers = &workers;
         std::thread::scope(|s| {
             for k0 in (0..n).step_by(chunk.max(1)) {
@@ -903,25 +919,27 @@ mod tests {
         let d = dim(p);
         let bodies0 = Bodies::from_parts(&parts, &tree.order);
         let mut moments = vec![C::ZERO; ncells * d];
-        crate::moments::compute_moments(&bodies0, &tree, p, &mut moments);
+        crate::moments::compute_moments(&bodies0.coords(), &tree, p, &mut moments);
         let pows = crate::moments::multipole_power(&moments, ncells, p);
         let binom = crate::moments::binomials(p);
-        let (_, fmin) = crate::mac::f_prepass(&bodies0, &tree);
+        let (_, fmin) = crate::mac::f_prepass(&bodies0.coords(), &tree);
 
         let mut bs = bodies0.clone();
         let mut ls = vec![C::ZERO; ncells * d];
-        dual_walk(
-            &mut bs, &tree, p, eps, &pows, &binom, &fmin, &moments, &mut ls, None,
-        );
+        {
+            let (c, mut a) = bs.split_mut();
+            dual_walk(&c, &mut a, &tree, p, eps, &pows, &binom, &fmin, &moments, &mut ls, None);
+        }
 
         let mut half = crate::harmonic::HalfExp::zeros(ncells, p);
-        crate::moments::compute_moments_half(&bodies0, &tree, p, &mut half);
+        crate::moments::compute_moments_half(&bodies0.coords(), &tree, p, &mut half);
         let hpows = crate::moments::multipole_power_half(&half, ncells, p);
         let mut bp = bodies0.clone();
         let mut lp = crate::harmonic::HalfExp::zeros(ncells, p);
-        dual_walk_par_half(
-            &mut bp, &tree, p, eps, &hpows, &binom, &fmin, &half, &mut lp, nthreads,
-        );
+        {
+            let (c, mut a) = bp.split_mut();
+            dual_walk_par_half(&c, &mut a, &tree, p, eps, &hpows, &binom, &fmin, &half, &mut lp, nthreads);
+        }
 
         for c in 0..ncells {
             for ni in 0..=p {
@@ -965,13 +983,13 @@ mod tests {
         let ncells = tree.cells.len();
         let mut moments = vec![C::ZERO; ncells * d];
         let bodies = Bodies::from_parts(&parts, &tree.order);
-        crate::moments::compute_moments(&bodies, &tree, p, &mut moments);
+        crate::moments::compute_moments(&bodies.coords(), &tree, p, &mut moments);
         let pows = crate::moments::multipole_power(&moments, ncells, p);
         let binom = crate::moments::binomials(p);
-        let (_, fmin) = crate::mac::f_prepass(&bodies, &tree);
+        let (_, fmin) = crate::mac::f_prepass(&bodies.coords(), &tree);
         let run = || {
             let rec = record_pairs_par(
-                &bodies, &tree, p, eps, &pows, &binom, &fmin, &moments, nthreads,
+                &bodies.coords(), &tree, p, eps, &pows, &binom, &fmin, &moments, nthreads, true,
             );
             assert!(!rec.pairs.is_empty());
             let mut s = rec.pairs;
@@ -991,12 +1009,12 @@ mod tests {
         let ncells = tree.cells.len();
         let mut moments = vec![C::ZERO; ncells * d];
         let bodies = Bodies::from_parts(&parts, &tree.order);
-        crate::moments::compute_moments(&bodies, &tree, p, &mut moments);
+        crate::moments::compute_moments(&bodies.coords(), &tree, p, &mut moments);
         let pows = crate::moments::multipole_power(&moments, ncells, p);
         let binom = crate::moments::binomials(p);
-        let (_, fmin) = crate::mac::f_prepass(&bodies, &tree);
+        let (_, fmin) = crate::mac::f_prepass(&bodies.coords(), &tree);
         let rec = record_pairs_par(
-            &bodies, &tree, p, eps, &pows, &binom, &fmin, &moments, nthreads,
+            &bodies.coords(), &tree, p, eps, &pows, &binom, &fmin, &moments, nthreads, true,
         );
         assert!(!rec.p2p.is_empty());
         for &(a, b) in &rec.p2p {
@@ -1027,22 +1045,24 @@ mod tests {
         let ncells = tree.cells.len();
         let mut moments = vec![C::ZERO; ncells * d];
         let bodies0 = Bodies::from_parts(&parts, &tree.order);
-        crate::moments::compute_moments(&bodies0, &tree, p, &mut moments);
+        crate::moments::compute_moments(&bodies0.coords(), &tree, p, &mut moments);
         let pows = crate::moments::multipole_power(&moments, ncells, p);
         let binom = crate::moments::binomials(p);
-        let (_, fmin) = crate::mac::f_prepass(&bodies0, &tree);
+        let (_, fmin) = crate::mac::f_prepass(&bodies0.coords(), &tree);
 
         let mut bs = bodies0.clone();
         let mut ls = vec![C::ZERO; ncells * d];
-        dual_walk(
-            &mut bs, &tree, p, eps, &pows, &binom, &fmin, &moments, &mut ls, None,
-        );
+        {
+            let (c, mut a) = bs.split_mut();
+            dual_walk(&c, &mut a, &tree, p, eps, &pows, &binom, &fmin, &moments, &mut ls, None);
+        }
 
         let mut bp = bodies0.clone();
         let mut lp = vec![C::ZERO; ncells * d];
-        dual_walk_par(
-            &mut bp, &tree, p, eps, &pows, &binom, &fmin, &moments, &mut lp, nthreads,
-        );
+        {
+            let (c, mut a) = bp.split_mut();
+            dual_walk_par(&c, &mut a, &tree, p, eps, &pows, &binom, &fmin, &moments, &mut lp, nthreads);
+        }
 
         for i in 0..ncells * d {
             // Any real pair-split bug would differ at the level of the summed

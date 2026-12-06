@@ -386,7 +386,7 @@ mod tests {
                 let bodies = crate::bodies::Bodies::from_parts(&parts, &tree.order);
                 let ncells = tree.cells.len();
                 let mut m = crate::harmonic::HalfExp::zeros(ncells, p);
-                crate::moments::compute_moments_half(&bodies, &tree, p, &mut m);
+                crate::moments::compute_moments_half(&bodies.coords(), &tree, p, &mut m);
                 let cells: [u32; 8] = [0u32, 1, 2, 3, 4, 5, 6, 7];
                 let mut s = Scratch::new(p);
                 unsafe {
@@ -415,7 +415,7 @@ mod tests {
         let bodies = crate::bodies::Bodies::from_parts(&parts, &tree.order);
         let ncells = tree.cells.len();
         let mut moments = crate::harmonic::HalfExp::zeros(ncells, p);
-        crate::moments::compute_moments_half(&bodies, &tree, p, &mut moments);
+        crate::moments::compute_moments_half(&bodies.coords(), &tree, p, &mut moments);
 
         let dst = (1..ncells)
             .find(|&c| tree.is_leaf(c) && tree.cells[c].count > 0)

@@ -142,10 +142,11 @@ fn integrate(
     let parts = plummer(n, [0.0; 3], 42);
     let n_leaf = env_u64("FMM_ENERGY_NLEAF", 128);
     let mut fmm = Fmm::new(&parts, p, eps, n_leaf);
-    let res0 = fmm.run_threaded(&parts, threads);
-    let s0 = warm_start(&parts, &res0.pot);
+    let mut ws = fmm::fmm::FmmWorkspace::new();
+    fmm.run_threaded_into(&parts, threads, &mut ws);
+    let s0 = warm_start(&parts, &ws.pot);
     let mut s = s0;
-    let e0 = kinetic(&s) + potential(&s, &res0.pot);
+    let e0 = kinetic(&s) + potential(&s, &ws.pot);
     let mut e_min = e0;
     let mut e_max = e0;
     let mut e_last = e0;
@@ -163,9 +164,9 @@ fn integrate(
         }
         let parts = to_parts(&s);
         fmm.refresh(&parts);
-        let res = fmm.run_threaded(&parts, threads);
+        fmm.run_threaded_into(&parts, threads, &mut ws);
         for i in 0..n {
-            let a = res.accel[i];
+            let a = ws.accel[i];
             s.v[i][0] += dt * a[0];
             s.v[i][1] += dt * a[1];
             s.v[i][2] += dt * a[2];
@@ -176,7 +177,7 @@ fn integrate(
             s.x[i][1] += 0.5 * dt * v[1];
             s.x[i][2] += 0.5 * dt * v[2];
         }
-        let e = kinetic(&s) + potential(&s, &res.pot);
+        let e = kinetic(&s) + potential(&s, &ws.pot);
         e_min = e_min.min(e);
         e_max = e_max.max(e);
         e_last = e;
